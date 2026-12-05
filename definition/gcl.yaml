@@ -6,12 +6,9 @@ metadata:
     title: MCP Server Signature Verification
     category: Custom
     description: >-
-      Verifies that an MCP server (or external party) is an authentic, trusted publisher and has
-      not been tampered with — supply-chain provenance for MCP . Fails closed. Mechanisms:
-      RFC 9421 HTTP Message Signatures (standards-conformant, default) or compact JWS (fallback),
-      or auto. Key sources per publisher: pinned PEM (A), JWKS URL (B, fetched+cached), or a
-      vault-bound secret via security:sensitive (C). Configurable phase (request/response) so it
-      binds as an inbound or outbound policy. enforce or observe.
+      Verifies the upstream MCP server is an authentic, trusted publisher (supply-chain provenance).
+      RFC 9421 HTTP Message Signatures (default) or compact JWS; key sources: pinned PEM, JWKS URL,
+      or vault secret. Fail-closed.
     metadata/interfaceScope: api,resource
 spec:
   extends:
