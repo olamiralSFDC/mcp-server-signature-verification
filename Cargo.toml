@@ -1,0 +1,45 @@
+# Copyright 2026 Salesforce, Inc. All rights reserved.
+[package]
+name = "mcp_server_signature_verification"
+version = "1.0.0"
+rust-version = "1.88.0"
+edition = "2021"
+resolver = "2"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[package.metadata.anypoint]
+group_id = "<YOUR_ANYPOINT_ORG_ID>"
+definition_asset_id = "mcp-server-signature-verification"
+implementation_asset_id = "mcp-server-signature-verification-flex"
+
+[dependencies]
+pdk = { version = "1.11.0" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+anyhow = "1.0"
+pdk-jwt-lib = { version = "1.11.0" }
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
+# Crypto for Mode B JWK->PEM AND the RFC 9421 raw-signature verifier. Pinned to the SAME
+# versions pdk-jwt-lib resolves (rsa 0.9.10, p256/p384 0.14) so they dedupe into one crypto
+# stack in the WASM. `ecdsa` feature exposes VerifyingKey + the Verifier trait for 9421;
+# rsa pkcs1v15/pss + sha2 cover the rsa-* 9421 algorithms.
+rsa = { version = "0.9.10", features = ["pem", "sha2"] }
+p256 = { version = "0.14.0", features = ["pem", "pkcs8", "ecdsa"] }
+p384 = { version = "0.14.0", features = ["pem", "pkcs8", "ecdsa"] }
+sha2 = { version = "0.10", default-features = false }
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+pdk-test = { version = "1.11.0" }
+pdk-unit = { version = "1.11.0" }
+httpmock = "0.6"
+reqwest = "0.11"
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+lto = true
+opt-level = 'z'
+strip = "debuginfo"

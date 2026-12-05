@@ -1,0 +1,163 @@
+---
+apiVersion: gateway.mulesoft.com/v1alpha1
+kind: Extension
+metadata:
+  labels:
+    title: MCP Server Signature Verification
+    category: Custom
+    description: >-
+      Verifies that an MCP server (or external party) is an authentic, trusted publisher and has
+      not been tampered with — supply-chain provenance for MCP . Fails closed. Mechanisms:
+      RFC 9421 HTTP Message Signatures (standards-conformant, default) or compact JWS (fallback),
+      or auto. Key sources per publisher: pinned PEM (A), JWKS URL (B, fetched+cached), or a
+      vault-bound secret via security:sensitive (C). Configurable phase (request/response) so it
+      binds as an inbound or outbound policy. enforce or observe.
+    metadata/interfaceScope: api,resource
+spec:
+  extends:
+    - name: extension-definition
+      namespace: default
+  properties:
+    # --- WHERE the signature is read from, and WHICH phase(s) to enforce ---
+    # At least one of verifyRequest / verifyResponse must be true (checked at runtime).
+    verifyRequest:
+      type: boolean
+      default: false
+      description: >-
+        Verify a signature presented on the REQUEST (e.g. a server/onboarding
+        assertion). Use when the policy is bound so the signed party is on the
+        request side.
+    verifyResponse:
+      type: boolean
+      default: true
+      description: >-
+        Verify a signature presented on the RESPONSE (e.g. the MCP server proving
+        its provenance). The core #34 case for an upstream/outbound binding.
+    # --- WHICH signature mechanism ---
+    mechanism:
+      type: string
+      enum:
+        - rfc9421
+        - jws
+        - auto
+      default: rfc9421
+      description: >-
+        Signature mechanism to verify. "rfc9421" (default, standards-conformant) = IETF HTTP
+        Message Signatures (Signature-Input / Signature fields, HTTP components signed in place).
+        "jws" = a compact JWS presented in signatureHeader (fallback for publishers that cannot
+        emit RFC 9421, or for a pre-minted durable signed credential). "auto" = prefer RFC 9421
+        when its fields are present, else fall back to the JWS header.
+    signatureHeader:
+      type: string
+      default: X-MCP-Server-Signature
+      description: >-
+        Name of the HTTP header carrying the compact JWS (mechanism = jws / auto).
+    # --- WHAT is accepted ---
+    allowedAlgorithms:
+      type: array
+      items:
+        type: string
+      default: ["ecdsa-p256-sha256", "ecdsa-p384-sha384", "rsa-pss-sha512", "ES256", "RS256"]
+      description: >-
+        Accepted algorithm identifiers. For mechanism=rfc9421 these are RFC 9421 HTTP Signature
+        Algorithm names (e.g. ecdsa-p256-sha256, rsa-pss-sha512). For mechanism=jws these are JWS
+        "alg" values (e.g. ES256, RS256). The presented alg must be in this list (anti-downgrade).
+    requiredPublisherClaim:
+      type: string
+      default: publisher
+      description: >-
+        JWS payload claim that names the publisher (matched against trustedPublishers[].name).
+    # --- Trusted publishers (per-publisher key source: Mode A pinned PEM OR Mode B JWKS URL) ---
+    trustedPublishers:
+      type: array
+      items:
+        type: object
+        properties:
+          name:
+            type: string
+          kid:
+            type: string
+          alg:
+            type: string
+          publicKeyPem:
+            type: string
+            # Marked sensitive for UI masking. NOTE: this is a PUBLIC verification key — strictly
+            # not secret (the private signing key lives with the publisher, never here), so vaulting
+            # is a governance choice, not a secrecy need. API Manager UI secret-binding engages only
+            # for TOP-LEVEL sensitive fields, not this array-nested one; for vault-sourced keys use
+            # the deploy-time pattern (K8s Secret / External Secrets Operator / Helm / FLEX_CONFIG).
+            # The generated Rust field stays a String (resolved PEM injected at init = Mode A).
+            "@context":
+              "@characteristics":
+                - "security:sensitive"
+          jwksUrl:
+            type: string
+            format: service
+        required:
+          - name
+      default: []
+      description: >-
+        Allowlist of trusted publishers. Each entry supplies its key via EXACTLY ONE source:
+        publicKeyPem (Mode A — a pinned PEM; can be bound to a vault secret via security:sensitive,
+        "Mode C") OR jwksUrl (Mode B — a JWKS endpoint whose keys are fetched + cached, selected by
+        kid). Publishers may mix sources freely. A token is accepted only if it is validly signed by
+        the matched publisher's key (by kid when present), in-date, with the publisher claim bound to
+        the key owner.
+    # --- Mode B (JWKS) tuning ---
+    jwksCacheTtlSeconds:
+      type: integer
+      default: 3600
+      description: >-
+        Time-to-live (seconds) for a cached JWKS document. On expiry the next
+        verification refetches the JWKS. Applies only to jwksUrl publishers.
+    jwksServeStaleOnError:
+      type: boolean
+      default: false
+      description: >-
+        If true, when a JWKS refetch fails (network/non-200) but an expired copy is
+        still cached, use the stale keys instead of failing (availability over
+        strict freshness). Default false = fail-closed: a fetch failure flows through
+        the enforce/observe switch. Serving stale keys is logged as a warning.
+    # --- Mode C: one trusted publisher whose key comes from a TOP-LEVEL sensitive field, so API
+    #     Manager (connected mode) can bind it to Anypoint Secrets Manager / an external vault.
+    #     (The trustedPublishers[] array above stays for multi-publisher / JWKS; this is additive.
+    #     At runtime, when vaultPublisherKeyPem is set it is merged in as an extra trusted publisher.)
+    vaultPublisherName:
+      type: string
+      description: >-
+        Publisher name for the vault-bound key (matched against the signed publisher claim, JWS
+        mechanism). Required if vaultPublisherKeyPem is set.
+    vaultPublisherKid:
+      type: string
+      description: Optional kid for the vault-bound key.
+    vaultPublisherAlg:
+      type: string
+      description: Optional algorithm for the vault-bound key.
+    vaultPublisherKeyPem:
+      type: string
+      description: >-
+        SPKI PEM public key for one trusted publisher, as a TOP-LEVEL sensitive field. In connected
+        mode, bind this to a stored secret in Anypoint Secrets Manager (or a connected external
+        vault) via "Use a stored secret" — the resolved PEM is injected at init. Note: a public
+        verification key is not itself secret; vaulting centralizes key governance/rotation.
+      "@context":
+        "@characteristics":
+          - "security:sensitive"
+    # --- Failure behaviour ---
+    enforcement:
+      type: string
+      enum:
+        - enforce
+        - observe
+      default: enforce
+      description: >-
+        enforce = reject invalid/untrusted/absent signatures (fail closed).
+        observe = log the violation but allow (for rollout/soak before enforcing).
+    rejectStatusCode:
+      type: integer
+      default: 403
+      description: HTTP status returned on a rejected (enforced) verification.
+  # trustedPublishers is no longer hard-required: a config may instead (or also) supply a single
+  # vault-bound publisher via vaultPublisherKeyPem. The policy fails closed at load time if NEITHER
+  # a trustedPublishers entry NOR a vault publisher is present.
+  required: []

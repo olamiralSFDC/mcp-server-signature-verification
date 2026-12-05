@@ -1,0 +1,11 @@
+target
+playground/config/custom-policies/*
+!playground/config/custom-policies/note.txt
+.pdk
+registration.yaml
+certificate.yaml
+
+# generated gateway registration (may contain a connection token)
+**/registration.yaml
+# test private keys (demo only, but keep out of any share)
+tests/keys/*private*.pem
