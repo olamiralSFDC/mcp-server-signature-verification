@@ -38,8 +38,7 @@ const CONTENT_TYPE: &str = "application/json";
 const CREATED: i64 = 1_700_000_000;
 
 /// A real MCP JSON-RPC tools/call request body.
-const MCP_TOOLS_CALL: &str =
-    r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_item","arguments":{"id":"1"}}}"#;
+const MCP_TOOLS_CALL: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_item","arguments":{"id":"1"}}}"#;
 
 fn sig_input_value() -> String {
     format!(
@@ -78,7 +77,11 @@ fn policy_config() -> PolicyConfig {
 }
 
 async fn harness() -> anyhow::Result<(TestComposite, String)> {
-    let backend_config = HttpMockConfig::builder().port(80).version("latest").hostname("backend").build();
+    let backend_config = HttpMockConfig::builder()
+        .port(80)
+        .version("latest")
+        .hostname("backend")
+        .build();
     let api_config = ApiConfig::builder()
         .name("mcpFlowApi")
         .upstream(&backend_config)
@@ -126,7 +129,11 @@ async fn mcp_tools_call_with_valid_signature_reaches_server() -> anyhow::Result<
         .body(MCP_TOOLS_CALL)
         .send()
         .await?;
-    assert_eq!(resp.status().as_u16(), 200, "signed MCP tools/call must reach the MCP server");
+    assert_eq!(
+        resp.status().as_u16(),
+        200,
+        "signed MCP tools/call must reach the MCP server"
+    );
     let body = resp.text().await?;
     assert!(
         body.contains("\"result\"") && body.contains("item-1"),
@@ -146,7 +153,11 @@ async fn mcp_tools_call_without_signature_is_blocked() -> anyhow::Result<()> {
         .body(MCP_TOOLS_CALL)
         .send()
         .await?;
-    assert_eq!(resp.status().as_u16(), 403, "unsigned MCP tools/call must be blocked before the server");
+    assert_eq!(
+        resp.status().as_u16(),
+        403,
+        "unsigned MCP tools/call must be blocked before the server"
+    );
     let body = resp.text().await?;
     assert!(
         body.contains("mcp_server_signature_verification_failed"),

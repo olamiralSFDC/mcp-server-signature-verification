@@ -96,7 +96,11 @@ async fn valid_trusted_signature_passes() -> anyhow::Result<()> {
         .header("X-MCP-Server-Signature", VALID_JWS.trim())
         .send()
         .await?;
-    assert_eq!(resp.status(), 202, "valid trusted JWS must reach the upstream");
+    assert_eq!(
+        resp.status(),
+        202,
+        "valid trusted JWS must reach the upstream"
+    );
     Ok(())
 }
 
@@ -104,7 +108,11 @@ async fn valid_trusted_signature_passes() -> anyhow::Result<()> {
 async fn absent_signature_is_rejected() -> anyhow::Result<()> {
     let (_c, url) = harness().await?;
     let resp = reqwest::get(format!("{url}/mcp/")).await?;
-    assert_eq!(resp.status(), 403, "missing signature must be rejected (fail closed)");
+    assert_eq!(
+        resp.status(),
+        403,
+        "missing signature must be rejected (fail closed)"
+    );
     Ok(())
 }
 
@@ -117,6 +125,10 @@ async fn untrusted_signature_is_rejected() -> anyhow::Result<()> {
         .header("X-MCP-Server-Signature", UNTRUSTED_JWS.trim())
         .send()
         .await?;
-    assert_eq!(resp.status(), 403, "signature from an untrusted key must be rejected");
+    assert_eq!(
+        resp.status(),
+        403,
+        "signature from an untrusted key must be rejected"
+    );
     Ok(())
 }
