@@ -31,11 +31,15 @@ const CREATED: i64 = 1_700_000_000;
 
 // REQUEST-phase covered set (@method + content-type).
 fn sig_input_value() -> String {
-    format!(r#"sig1=("@method" "content-type");created={CREATED};keyid="pub-key-1";alg="ecdsa-p256-sha256""#)
+    format!(
+        r#"sig1=("@method" "content-type");created={CREATED};keyid="pub-key-1";alg="ecdsa-p256-sha256""#
+    )
 }
 fn sig_base(method: &str) -> String {
     let after = sig_input_value().strip_prefix("sig1=").unwrap().to_string();
-    format!("\"@method\": {method}\n\"content-type\": {CONTENT_TYPE}\n\"@signature-params\": {after}")
+    format!(
+        "\"@method\": {method}\n\"content-type\": {CONTENT_TYPE}\n\"@signature-params\": {after}"
+    )
 }
 fn signature_value(method: &str) -> String {
     let sk = SigningKey::from_pkcs8_pem(TRUSTED_PRIV).unwrap();
@@ -63,20 +67,32 @@ async fn harness(
     cfg: serde_json::Value,
     resp_headers: Vec<(&'static str, String)>,
 ) -> anyhow::Result<(TestComposite, String)> {
-    let backend_config = HttpMockConfig::builder().port(80).version("latest").hostname("backend").build();
+    let backend_config = HttpMockConfig::builder()
+        .port(80)
+        .version("latest")
+        .hostname("backend")
+        .build();
     let api_config = ApiConfig::builder()
         .name(name)
         .upstream(&backend_config)
         .path("/mcp/")
         .port(port)
-        .policies([PolicyConfig::builder().name(POLICY_NAME).configuration(cfg).build()])
+        .policies([PolicyConfig::builder()
+            .name(POLICY_NAME)
+            .configuration(cfg)
+            .build()])
         .build();
     let flex_config = FlexConfig::builder()
-        .version("1.13.0").hostname("local-flex").with_api(api_config)
+        .version("1.13.0")
+        .hostname("local-flex")
+        .with_api(api_config)
         .config_mounts([(POLICY_DIR, "policy"), (COMMON_CONFIG_DIR, "common")])
         .build();
     let composite = TestComposite::builder()
-        .with_service(flex_config).with_service(backend_config).build().await?;
+        .with_service(flex_config)
+        .with_service(backend_config)
+        .build()
+        .await?;
     let flex: Flex = composite.service()?;
     let url = flex.external_url(port).unwrap();
     let backend: HttpMock = composite.service()?;
@@ -117,11 +133,24 @@ async fn outbound_valid_server_signature_passes() -> anyhow::Result<()> {
         "mechanism": "rfc9421", "verifyRequest": false, "verifyResponse": true
     }));
     let (_c, url) = harness(
-        8085, "outboundOk", cfg,
-        vec![("signature-input", resp_sig_input()), ("signature", resp_signature(200))],
-    ).await?;
-    let resp = reqwest::Client::new().get(format!("{url}/mcp/")).send().await?;
-    assert_eq!(resp.status().as_u16(), 200, "a validly-signed upstream response must pass to the client");
+        8085,
+        "outboundOk",
+        cfg,
+        vec![
+            ("signature-input", resp_sig_input()),
+            ("signature", resp_signature(200)),
+        ],
+    )
+    .await?;
+    let resp = reqwest::Client::new()
+        .get(format!("{url}/mcp/"))
+        .send()
+        .await?;
+    assert_eq!(
+        resp.status().as_u16(),
+        200,
+        "a validly-signed upstream response must pass to the client"
+    );
     Ok(())
 }
 
@@ -132,8 +161,15 @@ async fn outbound_absent_server_signature_is_rejected() -> anyhow::Result<()> {
         "mechanism": "rfc9421", "verifyRequest": false, "verifyResponse": true
     }));
     let (_c, url) = harness(8086, "outboundAbsent", cfg, vec![]).await?;
-    let resp = reqwest::Client::new().get(format!("{url}/mcp/")).send().await?;
-    assert_eq!(resp.status().as_u16(), 403, "an unsigned upstream response must be rejected");
+    let resp = reqwest::Client::new()
+        .get(format!("{url}/mcp/"))
+        .send()
+        .await?;
+    assert_eq!(
+        resp.status().as_u16(),
+        403,
+        "an unsigned upstream response must be rejected"
+    );
     Ok(())
 }
 
@@ -146,8 +182,15 @@ async fn observe_mode_allows_unsigned_request() -> anyhow::Result<()> {
         "mechanism": "rfc9421", "verifyRequest": true, "verifyResponse": false, "enforcement": "observe"
     }));
     let (_c, url) = harness(8087, "observeMode", cfg, vec![]).await?;
-    let resp = reqwest::Client::new().get(format!("{url}/mcp/")).send().await?;
-    assert_eq!(resp.status().as_u16(), 200, "observe mode must ALLOW an unsigned request through");
+    let resp = reqwest::Client::new()
+        .get(format!("{url}/mcp/"))
+        .send()
+        .await?;
+    assert_eq!(
+        resp.status().as_u16(),
+        200,
+        "observe mode must ALLOW an unsigned request through"
+    );
     Ok(())
 }
 
@@ -164,8 +207,13 @@ async fn auto_prefers_rfc9421_when_present() -> anyhow::Result<()> {
         .header("content-type", CONTENT_TYPE)
         .header("signature-input", sig_input_value())
         .header("signature", signature_value("GET"))
-        .send().await?;
-    assert_eq!(resp.status().as_u16(), 200, "auto must verify a present RFC 9421 signature");
+        .send()
+        .await?;
+    assert_eq!(
+        resp.status().as_u16(),
+        200,
+        "auto must verify a present RFC 9421 signature"
+    );
     Ok(())
 }
 
@@ -180,7 +228,12 @@ async fn auto_falls_back_to_jws_header() -> anyhow::Result<()> {
     let resp = reqwest::Client::new()
         .get(format!("{url}/mcp/"))
         .header("X-MCP-Server-Signature", VALID_JWS.trim())
-        .send().await?;
-    assert_eq!(resp.status().as_u16(), 200, "auto must fall back to the JWS header when no 9421 fields");
+        .send()
+        .await?;
+    assert_eq!(
+        resp.status().as_u16(),
+        200,
+        "auto must fall back to the JWS header when no 9421 fields"
+    );
     Ok(())
 }

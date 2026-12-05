@@ -16,7 +16,9 @@ fn mint(priv_pem: &str, publisher: &str, kid: &str, exp_offset: i64) -> String {
     let mut headers: HashMap<String, Value> = HashMap::new();
     headers.insert("alg".into(), Value::String("ES256".into()));
     headers.insert("kid".into(), Value::String(kid.into()));
-    let exp = Utc.timestamp_opt(Utc::now().timestamp() + exp_offset, 0).unwrap();
+    let exp = Utc
+        .timestamp_opt(Utc::now().timestamp() + exp_offset, 0)
+        .unwrap();
     let c = JWTClaims::new(Some(exp), None, None, claims, headers).unwrap();
     let g = JwtGenerator::new(SigningAlgorithm::Es, SigningKeyLength::Len256, priv_pem).unwrap();
     g.jwt(c).unwrap()
@@ -50,24 +52,48 @@ fn main() {
     // unit tests (which mint with controlled exp). 10y = 315360000s.
     const TEN_YEARS: i64 = 315_360_000;
     // valid, trusted
-    std::fs::write("tests/fixtures/valid.jws", mint(trusted, "acme-publisher", "pub-key-1", TEN_YEARS)).unwrap();
+    std::fs::write(
+        "tests/fixtures/valid.jws",
+        mint(trusted, "acme-publisher", "pub-key-1", TEN_YEARS),
+    )
+    .unwrap();
     // signed by untrusted key (claims acme-publisher) -> must be rejected
-    std::fs::write("tests/fixtures/untrusted.jws", mint(untrusted, "acme-publisher", "pub-key-1", TEN_YEARS)).unwrap();
+    std::fs::write(
+        "tests/fixtures/untrusted.jws",
+        mint(untrusted, "acme-publisher", "pub-key-1", TEN_YEARS),
+    )
+    .unwrap();
     // valid, trusted, but minted under a ROTATED kid (pub-key-2) -> exercises JWKS kid selection
-    std::fs::write("tests/fixtures/valid-rotated.jws", mint(trusted, "acme-publisher", "pub-key-2", TEN_YEARS)).unwrap();
+    std::fs::write(
+        "tests/fixtures/valid-rotated.jws",
+        mint(trusted, "acme-publisher", "pub-key-2", TEN_YEARS),
+    )
+    .unwrap();
 
     // --- JWKS fixtures (Mode B) served by the mock IdP backend ---
     // Standard set: the trusted key under kid pub-key-1.
     let jwks = json!({ "keys": [ ec_jwk(trusted_pub, "pub-key-1") ] });
-    std::fs::write("tests/fixtures/jwks.json", serde_json::to_vec_pretty(&jwks).unwrap()).unwrap();
+    std::fs::write(
+        "tests/fixtures/jwks.json",
+        serde_json::to_vec_pretty(&jwks).unwrap(),
+    )
+    .unwrap();
 
     // Rotated set: the trusted key is now published under pub-key-2 (key rotation at the IdP).
     let jwks_rotated = json!({ "keys": [ ec_jwk(trusted_pub, "pub-key-2") ] });
-    std::fs::write("tests/fixtures/jwks-rotated.json", serde_json::to_vec_pretty(&jwks_rotated).unwrap()).unwrap();
+    std::fs::write(
+        "tests/fixtures/jwks-rotated.json",
+        serde_json::to_vec_pretty(&jwks_rotated).unwrap(),
+    )
+    .unwrap();
 
     // Untrusted set: a DIFFERENT key published under the expected kid -> signature must fail.
     let jwks_untrusted = json!({ "keys": [ ec_jwk(untrusted_pub, "pub-key-1") ] });
-    std::fs::write("tests/fixtures/jwks-untrusted.json", serde_json::to_vec_pretty(&jwks_untrusted).unwrap()).unwrap();
+    std::fs::write(
+        "tests/fixtures/jwks-untrusted.json",
+        serde_json::to_vec_pretty(&jwks_untrusted).unwrap(),
+    )
+    .unwrap();
 
     println!("fixtures written to tests/fixtures/ (JWS + JWKS)");
 }

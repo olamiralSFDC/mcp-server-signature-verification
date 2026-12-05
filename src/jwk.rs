@@ -64,7 +64,12 @@ impl Jwks {
     pub fn select<'a>(&'a self, token_kid: Option<&str>) -> Option<&'a Jwk> {
         let usable = |k: &&Jwk| k.use_.as_deref() != Some("enc");
         if let Some(kid) = token_kid {
-            if let Some(k) = self.keys.iter().filter(usable).find(|k| k.kid.as_deref() == Some(kid)) {
+            if let Some(k) = self
+                .keys
+                .iter()
+                .filter(usable)
+                .find(|k| k.kid.as_deref() == Some(kid))
+            {
                 return Some(k);
             }
         }
@@ -87,7 +92,9 @@ pub fn jwk_to_pem(jwk: &Jwk) -> Result<String, String> {
 }
 
 fn b64url(field: &str, v: &Option<String>) -> Result<Vec<u8>, String> {
-    let s = v.as_deref().ok_or_else(|| format!("JWK missing '{field}'"))?;
+    let s = v
+        .as_deref()
+        .ok_or_else(|| format!("JWK missing '{field}'"))?;
     URL_SAFE_NO_PAD
         .decode(s.trim_end_matches('='))
         .map_err(|e| format!("JWK '{field}' is not valid base64url: {e}"))
@@ -138,7 +145,9 @@ fn ec_jwk_to_pem(jwk: &Jwk) -> Result<String, String> {
             pk.to_public_key_pem(LineEnding::LF)
                 .map_err(|e| format!("P-384 SPKI PEM encode failed: {e}"))
         }
-        other => Err(format!("unsupported EC curve '{other}' (only P-256, P-384)")),
+        other => Err(format!(
+            "unsupported EC curve '{other}' (only P-256, P-384)"
+        )),
     }
 }
 
@@ -170,8 +179,8 @@ mod tests {
 
     /// Build the P-256 JWK (x,y) from the known public PEM, so the test is self-contained.
     fn ec_jwk_from_pub() -> Jwk {
-        use p256::pkcs8::DecodePublicKey;
         use p256::elliptic_curve::sec1::ToSec1Point;
+        use p256::pkcs8::DecodePublicKey;
         let pk = p256::PublicKey::from_public_key_pem(EC_PUB).expect("read EC pub");
         let ep = pk.to_sec1_point(false); // uncompressed 0x04||x||y
         Jwk {
@@ -209,14 +218,21 @@ mod tests {
         let token = sign_es256("acme-publisher", "pub-key-1");
         let validator =
             SignatureValidator::new(SigningAlgorithm::Es, SigningKeyLength::Len256, pem).unwrap();
-        assert!(validator.validate(token).is_ok(), "JWK-derived PEM must verify a real JWS");
+        assert!(
+            validator.validate(token).is_ok(),
+            "JWK-derived PEM must verify a real JWS"
+        );
     }
 
     #[test]
     fn ec_jwk_matches_original_pem() {
         // Converting the key's JWK should reproduce the same SPKI PEM as the original file.
         let pem = jwk_to_pem(&ec_jwk_from_pub()).unwrap();
-        assert_eq!(pem.trim(), EC_PUB.trim(), "round-tripped PEM must equal the original");
+        assert_eq!(
+            pem.trim(),
+            EC_PUB.trim(),
+            "round-tripped PEM must equal the original"
+        );
     }
 
     // ---- RSA: derive the JWK (n,e) from a real 2048-bit public key, convert, round-trip ----
@@ -246,7 +262,11 @@ mod tests {
         // Must re-parse as RSA (same decoder pdk-jwt-lib uses) and equal the original key.
         use rsa::pkcs8::DecodePublicKey;
         rsa::RsaPublicKey::from_public_key_pem(&pem).expect("PEM must re-parse as RSA");
-        assert_eq!(pem.trim(), RSA_PUB.trim(), "round-tripped RSA PEM must equal the original");
+        assert_eq!(
+            pem.trim(),
+            RSA_PUB.trim(),
+            "round-tripped RSA PEM must equal the original"
+        );
     }
 
     #[test]
@@ -259,7 +279,8 @@ mod tests {
     fn rejects_bad_base64() {
         let jwk: Jwk = serde_json::from_value(json!({
             "kty":"RSA","e":"AQAB","n":"!!!not-base64!!!"
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(jwk_to_pem(&jwk).is_err());
     }
 
@@ -269,7 +290,8 @@ mod tests {
             "kty":"EC","crv":"P-256",
             "x": URL_SAFE_NO_PAD.encode([1u8; 10]),
             "y": URL_SAFE_NO_PAD.encode([2u8; 10])
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(jwk_to_pem(&jwk).is_err());
     }
 
@@ -278,18 +300,51 @@ mod tests {
     fn select_prefers_kid_match() {
         let jwks = Jwks {
             keys: vec![
-                Jwk { kty:"EC".into(), kid:Some("a".into()), alg:None, crv:None, n:None, e:None, x:None, y:None, use_:None },
-                Jwk { kty:"EC".into(), kid:Some("b".into()), alg:None, crv:None, n:None, e:None, x:None, y:None, use_:None },
+                Jwk {
+                    kty: "EC".into(),
+                    kid: Some("a".into()),
+                    alg: None,
+                    crv: None,
+                    n: None,
+                    e: None,
+                    x: None,
+                    y: None,
+                    use_: None,
+                },
+                Jwk {
+                    kty: "EC".into(),
+                    kid: Some("b".into()),
+                    alg: None,
+                    crv: None,
+                    n: None,
+                    e: None,
+                    x: None,
+                    y: None,
+                    use_: None,
+                },
             ],
         };
         assert_eq!(jwks.select(Some("b")).unwrap().kid.as_deref(), Some("b"));
-        assert!(jwks.select(Some("zzz")).is_none(), "no kid match + multiple keys → ambiguous → None");
+        assert!(
+            jwks.select(Some("zzz")).is_none(),
+            "no kid match + multiple keys → ambiguous → None"
+        );
     }
 
     #[test]
     fn select_single_key_when_no_kid() {
         let jwks = Jwks {
-            keys: vec![Jwk { kty:"EC".into(), kid:Some("only".into()), alg:None, crv:None, n:None, e:None, x:None, y:None, use_:None }],
+            keys: vec![Jwk {
+                kty: "EC".into(),
+                kid: Some("only".into()),
+                alg: None,
+                crv: None,
+                n: None,
+                e: None,
+                x: None,
+                y: None,
+                use_: None,
+            }],
         };
         assert_eq!(jwks.select(None).unwrap().kid.as_deref(), Some("only"));
     }
@@ -298,8 +353,28 @@ mod tests {
     fn select_skips_enc_keys() {
         let jwks = Jwks {
             keys: vec![
-                Jwk { kty:"RSA".into(), kid:Some("enc".into()), alg:None, crv:None, n:None, e:None, x:None, y:None, use_:Some("enc".into()) },
-                Jwk { kty:"RSA".into(), kid:Some("sig".into()), alg:None, crv:None, n:None, e:None, x:None, y:None, use_:Some("sig".into()) },
+                Jwk {
+                    kty: "RSA".into(),
+                    kid: Some("enc".into()),
+                    alg: None,
+                    crv: None,
+                    n: None,
+                    e: None,
+                    x: None,
+                    y: None,
+                    use_: Some("enc".into()),
+                },
+                Jwk {
+                    kty: "RSA".into(),
+                    kid: Some("sig".into()),
+                    alg: None,
+                    crv: None,
+                    n: None,
+                    e: None,
+                    x: None,
+                    y: None,
+                    use_: Some("sig".into()),
+                },
             ],
         };
         // no kid → should pick the single non-enc key

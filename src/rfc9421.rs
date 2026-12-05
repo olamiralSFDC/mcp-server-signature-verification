@@ -43,12 +43,12 @@ pub struct Sig9421 {
 /// The HTTP message facts the verifier needs to rebuild derived + field components. Supplied by the
 /// caller (extracted from the gateway request/response), keeping this module pure.
 pub struct MessageCtx<'a> {
-    pub method: &'a str,          // for @method (uppercased per RFC)
-    pub authority: &'a str,       // for @authority (host[:port], lowercased)
-    pub scheme: &'a str,          // for @scheme
-    pub path: &'a str,            // for @path
-    pub query: Option<&'a str>,   // for @query (includes leading '?')
-    pub status: Option<u16>,      // for @status (responses)
+    pub method: &'a str,        // for @method (uppercased per RFC)
+    pub authority: &'a str,     // for @authority (host[:port], lowercased)
+    pub scheme: &'a str,        // for @scheme
+    pub path: &'a str,          // for @path
+    pub query: Option<&'a str>, // for @query (includes leading '?')
+    pub status: Option<u16>,    // for @status (responses)
     /// Lookup for a covered HTTP field by lowercase name -> its (already comma-joined) value.
     pub headers: &'a dyn Fn(&str) -> Option<String>,
 }
@@ -82,10 +82,16 @@ pub fn parse(
     let params_raw = after.trim().to_string();
 
     // Inner list is the parenthesised, space-separated quoted component ids: ("@method" "@path" ...)
-    let open = params_raw.find('(').ok_or_else(|| Base9421Error::Malformed("no '(' in inner list".into()))?;
-    let close = params_raw.find(')').ok_or_else(|| Base9421Error::Malformed("no ')' in inner list".into()))?;
+    let open = params_raw
+        .find('(')
+        .ok_or_else(|| Base9421Error::Malformed("no '(' in inner list".into()))?;
+    let close = params_raw
+        .find(')')
+        .ok_or_else(|| Base9421Error::Malformed("no ')' in inner list".into()))?;
     if close < open {
-        return Err(Base9421Error::Malformed("')' before '(' in inner list".into()));
+        return Err(Base9421Error::Malformed(
+            "')' before '(' in inner list".into(),
+        ));
     }
     let inner = &params_raw[open + 1..close];
     let covered: Vec<String> = inner
@@ -94,7 +100,9 @@ pub fn parse(
         .filter(|t| !t.is_empty())
         .collect();
     if covered.is_empty() {
-        return Err(Base9421Error::Malformed("empty covered-component list".into()));
+        return Err(Base9421Error::Malformed(
+            "empty covered-component list".into(),
+        ));
     }
 
     // Parameters after the ')' : ;created=..;keyid="..";alg="..";expires=..
@@ -116,12 +124,23 @@ pub fn parse(
     let bytes_b64 = sv
         .strip_prefix(':')
         .and_then(|s| s.strip_suffix(':'))
-        .ok_or_else(|| Base9421Error::Malformed("Signature value is not a :byte-sequence:".into()))?;
+        .ok_or_else(|| {
+            Base9421Error::Malformed("Signature value is not a :byte-sequence:".into())
+        })?;
     let signature = B64
         .decode(bytes_b64)
         .map_err(|e| Base9421Error::Malformed(format!("Signature base64 decode failed: {e}")))?;
 
-    Ok(Sig9421 { label: label.to_string(), covered, params_raw, created, expires, keyid, alg, signature })
+    Ok(Sig9421 {
+        label: label.to_string(),
+        covered,
+        params_raw,
+        created,
+        expires,
+        keyid,
+        alg,
+        signature,
+    })
 }
 
 /// Reconstruct the RFC 9421 signature base from the covered components + message context.
@@ -147,7 +166,9 @@ fn component_value(id: &str, ctx: &MessageCtx) -> Result<String, Base9421Error> 
     // Derived components start with '@'. Parameterized ids (e.g. `"@query-param";name="x"`) are not
     // supported in this build — reject rather than silently mis-handle.
     if id.contains(';') {
-        return Err(Base9421Error::Unsupported(format!("parameterized component '{id}'")));
+        return Err(Base9421Error::Unsupported(format!(
+            "parameterized component '{id}'"
+        )));
     }
     match id {
         "@method" => Ok(ctx.method.to_ascii_uppercase()),
@@ -200,7 +221,8 @@ pub fn verify(alg: Alg9421, pem: &str, base: &[u8], signature: &[u8]) -> Result<
                 .map_err(|e| format!("P-256 key parse: {e}"))?;
             let sig = Signature::from_slice(signature)
                 .map_err(|e| format!("P-256 signature parse: {e}"))?;
-            vk.verify(base, &sig).map_err(|e| format!("P-256 verify: {e}"))
+            vk.verify(base, &sig)
+                .map_err(|e| format!("P-256 verify: {e}"))
         }
         Alg9421::EcdsaP384Sha384 => {
             use p384::ecdsa::signature::Verifier;
@@ -210,7 +232,8 @@ pub fn verify(alg: Alg9421, pem: &str, base: &[u8], signature: &[u8]) -> Result<
                 .map_err(|e| format!("P-384 key parse: {e}"))?;
             let sig = Signature::from_slice(signature)
                 .map_err(|e| format!("P-384 signature parse: {e}"))?;
-            vk.verify(base, &sig).map_err(|e| format!("P-384 verify: {e}"))
+            vk.verify(base, &sig)
+                .map_err(|e| format!("P-384 verify: {e}"))
         }
         Alg9421::RsaPssSha512 => {
             use rsa::pkcs8::DecodePublicKey;
@@ -221,7 +244,8 @@ pub fn verify(alg: Alg9421, pem: &str, base: &[u8], signature: &[u8]) -> Result<
             let vk: VerifyingKey<sha2::Sha512> = VerifyingKey::new(pk);
             let sig = Signature::try_from(signature)
                 .map_err(|e| format!("RSA-PSS signature parse: {e}"))?;
-            vk.verify(base, &sig).map_err(|e| format!("RSA-PSS verify: {e}"))
+            vk.verify(base, &sig)
+                .map_err(|e| format!("RSA-PSS verify: {e}"))
         }
         Alg9421::RsaV15Sha256 => {
             use rsa::pkcs1v15::{Signature, VerifyingKey};
@@ -232,7 +256,8 @@ pub fn verify(alg: Alg9421, pem: &str, base: &[u8], signature: &[u8]) -> Result<
             let vk: VerifyingKey<sha2::Sha256> = VerifyingKey::new(pk);
             let sig = Signature::try_from(signature)
                 .map_err(|e| format!("RSA-v1_5 signature parse: {e}"))?;
-            vk.verify(base, &sig).map_err(|e| format!("RSA-v1_5 verify: {e}"))
+            vk.verify(base, &sig)
+                .map_err(|e| format!("RSA-v1_5 verify: {e}"))
         }
     }
 }
@@ -275,7 +300,9 @@ mod tests {
     //! mapping, and real round-trip verification (sign a base with a test key, verify it here).
     use super::*;
 
-    fn headers_fn(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+    fn headers_fn(
+        pairs: &'static [(&'static str, &'static str)],
+    ) -> impl Fn(&str) -> Option<String> {
         move |name: &str| {
             pairs
                 .iter()
@@ -290,7 +317,10 @@ mod tests {
         let sg = "sig1=:YWJj:"; // base64("abc")
         let s = parse(si, sg, None).expect("parse");
         assert_eq!(s.label, "sig1");
-        assert_eq!(s.covered, vec!["@method", "@authority", "@path", "content-type"]);
+        assert_eq!(
+            s.covered,
+            vec!["@method", "@authority", "@path", "content-type"]
+        );
         assert_eq!(s.created, Some(1700000000));
         assert_eq!(s.keyid.as_deref(), Some("pub-key-1"));
         assert_eq!(s.alg.as_deref(), Some("ecdsa-p256-sha256"));
@@ -338,8 +368,19 @@ mod tests {
         let sg = "sig1=:YWJj:";
         let s = parse(si, sg, None).unwrap();
         let h = headers_fn(&[]);
-        let ctx = MessageCtx { method: "GET", authority: "a", scheme: "https", path: "/", query: None, status: None, headers: &h };
-        assert_eq!(signature_base(&s, &ctx), Err(Base9421Error::MissingComponent("content-type".into())));
+        let ctx = MessageCtx {
+            method: "GET",
+            authority: "a",
+            scheme: "https",
+            path: "/",
+            query: None,
+            status: None,
+            headers: &h,
+        };
+        assert_eq!(
+            signature_base(&s, &ctx),
+            Err(Base9421Error::MissingComponent("content-type".into()))
+        );
     }
 
     #[test]
@@ -348,14 +389,31 @@ mod tests {
         let sg = "sig1=:YWJj:";
         let s = parse(si, sg, None).unwrap();
         let h = headers_fn(&[]);
-        let ctx = MessageCtx { method: "GET", authority: "a", scheme: "https", path: "/", query: None, status: None, headers: &h };
-        assert!(matches!(signature_base(&s, &ctx), Err(Base9421Error::Unsupported(_))));
+        let ctx = MessageCtx {
+            method: "GET",
+            authority: "a",
+            scheme: "https",
+            path: "/",
+            query: None,
+            status: None,
+            headers: &h,
+        };
+        assert!(matches!(
+            signature_base(&s, &ctx),
+            Err(Base9421Error::Unsupported(_))
+        ));
     }
 
     #[test]
     fn alg_mapping() {
-        assert_eq!(alg_from_str("ecdsa-p256-sha256"), Some(Alg9421::EcdsaP256Sha256));
-        assert_eq!(alg_from_str("ecdsa-p384-sha384"), Some(Alg9421::EcdsaP384Sha384));
+        assert_eq!(
+            alg_from_str("ecdsa-p256-sha256"),
+            Some(Alg9421::EcdsaP256Sha256)
+        );
+        assert_eq!(
+            alg_from_str("ecdsa-p384-sha384"),
+            Some(Alg9421::EcdsaP384Sha384)
+        );
         assert_eq!(alg_from_str("rsa-pss-sha512"), Some(Alg9421::RsaPssSha512));
         assert_eq!(alg_from_str("rsa-v1_5-sha256"), Some(Alg9421::RsaV15Sha256));
         assert_eq!(alg_from_str("hmac-sha256"), None);
@@ -377,11 +435,19 @@ mod tests {
         let s = parse(si, "sig1=:YWJj:", None).unwrap();
         let h = headers_fn(&[("content-type", "application/json")]);
         let ctx = MessageCtx {
-            method: "", authority: "", scheme: "", path: "", query: None,
-            status: Some(200), headers: &h,
+            method: "",
+            authority: "",
+            scheme: "",
+            path: "",
+            query: None,
+            status: Some(200),
+            headers: &h,
         };
         let base = signature_base(&s, &ctx).unwrap();
-        assert!(base.starts_with("\"@status\": 200\n\"content-type\": application/json\n"), "base: {base}");
+        assert!(
+            base.starts_with("\"@status\": 200\n\"content-type\": application/json\n"),
+            "base: {base}"
+        );
     }
 
     #[test]
@@ -415,15 +481,35 @@ mod tests {
         // placeholder signature; we recompute below
         let s0 = parse(si, "sig1=:YWJj:", None).unwrap();
         let h = headers_fn(&[]);
-        let ctx = MessageCtx { method: "POST", authority: "mcp.bv", scheme: "https", path: "/mcp/", query: None, status: None, headers: &h };
+        let ctx = MessageCtx {
+            method: "POST",
+            authority: "mcp.bv",
+            scheme: "https",
+            path: "/mcp/",
+            query: None,
+            status: None,
+            headers: &h,
+        };
         let base = signature_base(&s0, &ctx).unwrap();
 
         let sig: Signature = sk.sign(base.as_bytes());
-        assert!(verify(Alg9421::EcdsaP256Sha256, pub_pem, base.as_bytes(), &sig.to_bytes()).is_ok());
+        assert!(verify(
+            Alg9421::EcdsaP256Sha256,
+            pub_pem,
+            base.as_bytes(),
+            &sig.to_bytes()
+        )
+        .is_ok());
 
         // tampered base must fail
         let bad = base.replace("/mcp/", "/evil/");
-        assert!(verify(Alg9421::EcdsaP256Sha256, pub_pem, bad.as_bytes(), &sig.to_bytes()).is_err());
+        assert!(verify(
+            Alg9421::EcdsaP256Sha256,
+            pub_pem,
+            bad.as_bytes(),
+            &sig.to_bytes()
+        )
+        .is_err());
     }
 
     #[test]
@@ -446,10 +532,26 @@ mod tests {
         use rsa::signature::rand_core::{CryptoRng, RngCore};
         struct Z(u64);
         impl RngCore for Z {
-            fn next_u32(&mut self) -> u32 { self.0 = self.0.wrapping_add(0x9E3779B9); self.0 as u32 }
-            fn next_u64(&mut self) -> u64 { self.0 = self.0.wrapping_add(0x9E3779B97F4A7C15); self.0 }
-            fn fill_bytes(&mut self, d: &mut [u8]) { for b in d { *b = self.next_u32() as u8; } }
-            fn try_fill_bytes(&mut self, d: &mut [u8]) -> Result<(), rsa::signature::rand_core::Error> { self.fill_bytes(d); Ok(()) }
+            fn next_u32(&mut self) -> u32 {
+                self.0 = self.0.wrapping_add(0x9E3779B9);
+                self.0 as u32
+            }
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E3779B97F4A7C15);
+                self.0
+            }
+            fn fill_bytes(&mut self, d: &mut [u8]) {
+                for b in d {
+                    *b = self.next_u32() as u8;
+                }
+            }
+            fn try_fill_bytes(
+                &mut self,
+                d: &mut [u8],
+            ) -> Result<(), rsa::signature::rand_core::Error> {
+                self.fill_bytes(d);
+                Ok(())
+            }
         }
         impl CryptoRng for Z {}
         Z(0x1234_5678)

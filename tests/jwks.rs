@@ -141,7 +141,10 @@ async fn get_with_sig(url: &str, jws: &str) -> anyhow::Result<u16> {
 async fn jwks_valid_signature_passes() -> anyhow::Result<()> {
     let (_c, url) = harness("/jwks.json", "/jwks.json", JWKS).await?;
     let status = get_with_sig(&url, VALID_JWS).await?;
-    assert_eq!(status, 202, "key fetched from JWKS must verify the JWS and reach upstream");
+    assert_eq!(
+        status, 202,
+        "key fetched from JWKS must verify the JWS and reach upstream"
+    );
     Ok(())
 }
 
@@ -149,7 +152,10 @@ async fn jwks_valid_signature_passes() -> anyhow::Result<()> {
 async fn jwks_untrusted_key_is_rejected() -> anyhow::Result<()> {
     let (_c, url) = harness("/jwks.json", "/jwks.json", JWKS_UNTRUSTED).await?;
     let status = get_with_sig(&url, VALID_JWS).await?;
-    assert_eq!(status, 403, "a JWKS key that didn't sign the token must be rejected");
+    assert_eq!(
+        status, 403,
+        "a JWKS key that didn't sign the token must be rejected"
+    );
     Ok(())
 }
 
