@@ -153,6 +153,8 @@ spec:
     rejectStatusCode:
       type: integer
       default: 403
+      minimum: 400
+      maximum: 599
       description: HTTP status returned on a rejected (enforced) verification.
   # trustedPublishers is no longer hard-required: a config may instead (or also) supply a single
   # vault-bound publisher via vaultPublisherKeyPem. The policy fails closed at load time if NEITHER
