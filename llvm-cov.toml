@@ -1,0 +1,5 @@
+# Minimum coverage thresholds enforced during CI.
+# Run: cargo llvm-cov --all-targets
+[report]
+fail-under-lines = 80
+ignore-filename-regex = "src/generated/.*|tests/.*"

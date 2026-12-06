@@ -1,0 +1,8 @@
+# Explicit formatting rules — consistent across all PDK policies.
+# Run: cargo fmt
+# Check: cargo fmt --check
+edition = "2021"
+max_width = 100
+use_small_heuristics = "Max"
+use_field_init_shorthand = true
+use_try_shorthand = true
