@@ -43,3 +43,16 @@ crate-type = ["cdylib"]
 lto = true
 opt-level = 'z'
 strip = "debuginfo"
+
+[lints.rust]
+# Surfacing unused code keeps the policy lean.
+unused = "warn"
+
+[lints.clippy]
+# Panics on the request path are fatal to the gateway worker; prefer explicit error handling.
+unwrap_used = "warn"
+expect_used = "warn"
+# Keep each function focused.
+cognitive_complexity = "warn"
+# Dead code is noise in a policy with a fixed public API surface.
+unused_self = "warn"
