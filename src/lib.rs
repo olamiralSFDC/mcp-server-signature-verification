@@ -43,6 +43,15 @@ use crate::jwk::Jwks;
 
 /// HTTP timeout for a JWKS fetch (Mode B).
 const JWKS_TIMEOUT_MS: u64 = 5000;
+/// Maximum body size accepted from a JWKS endpoint (64 KiB). Guards against memory exhaustion
+/// from a rogue or misbehaving JWKS server.
+const JWKS_MAX_BODY_BYTES: usize = 65536;
+/// How long (seconds) a failed JWKS fetch suppresses retries. Set as a plain TTL envelope in
+/// the cache via the backoff key so that the first request after the window re-attempts normally.
+const JWKS_BACKOFF_TTL_SECS: i64 = 30;
+/// Cache key prefix for the per-endpoint fetch-failure backoff marker.
+/// Full key: `"jwks-backoff:{endpoint_uri}"`.
+const JWKS_BACKOFF_KEY_PREFIX: &str = "jwks-backoff:";
 /// Cache id for the shared JWKS document cache.
 const JWKS_CACHE_ID: &str = "mcp-jwks";
 /// RFC 9421 field names.
@@ -417,6 +426,16 @@ fn decode_entry(raw: &[u8]) -> Option<(i64, &[u8])> {
     Some((i64::from_be_bytes(b), &raw[8..]))
 }
 
+/// Enforce the JWKS response body-size cap. Extracted as a pure function so it can be tested
+/// without a live HTTP client. Returns the body unchanged on success, or a descriptive error
+/// string whose value doubles as the `jwks_response_too_large` reason code.
+fn check_jwks_body_size(body: Vec<u8>) -> std::result::Result<Vec<u8>, String> {
+    if body.len() > JWKS_MAX_BODY_BYTES {
+        return Err("jwks_response_too_large".to_string());
+    }
+    Ok(body)
+}
+
 /// Fetch a JWKS document over HTTP from a PDK-provisioned Service. The Envoy cluster for this
 /// Service is auto-created at init (the `format: service` config field → generated service_create),
 /// so the dispatch resolves — unlike a hand-built Service, which Flex rejects with BadArgument.
@@ -436,7 +455,27 @@ async fn fetch_jwks(
     if status != 200 {
         return Err(format!("JWKS endpoint returned HTTP {status}"));
     }
-    Ok(resp.body().to_vec())
+    check_jwks_body_size(resp.body().to_vec())
+}
+
+/// Build the per-endpoint backoff cache key.
+fn jwks_backoff_key(endpoint_uri: &str) -> String {
+    format!("{JWKS_BACKOFF_KEY_PREFIX}{endpoint_uri}")
+}
+
+/// Return true when a fresh backoff marker is present in the cache for `endpoint_uri`, meaning a
+/// recent fetch failure is still within its suppression window. Pure aside from the cache read.
+fn jwks_in_backoff(cache: &dyn Cache, endpoint_uri: &str, now: i64) -> bool {
+    let key = jwks_backoff_key(endpoint_uri);
+    let raw = cache.get(&key);
+    raw.as_deref().and_then(decode_entry).map(|(exp, _)| now < exp).unwrap_or(false)
+}
+
+/// Record a fetch failure in the cache so subsequent calls within the backoff window skip the
+/// fetch. The marker uses the same envelope format as JWKS document entries.
+fn set_jwks_backoff(cache: &dyn Cache, endpoint_uri: &str, now: i64) {
+    let key = jwks_backoff_key(endpoint_uri);
+    let _ = cache.save(&key, encode_entry(now + JWKS_BACKOFF_TTL_SECS, b"1"));
 }
 
 /// Resolve a publisher's verifying key (as PEM) from its JWKS endpoint: cache-first with a
@@ -538,21 +577,33 @@ async fn resolve_jwks_pem(
 
     let body: Vec<u8> = if let Some(body) = fresh {
         body
+    } else if jwks_in_backoff(cache, &cache_key, now) {
+        logger::warn!("JWKS fetch suppressed by backoff for '{cache_key}'");
+        match decoded {
+            Some((_, stale)) if s.jwks_serve_stale => {
+                logger::warn!("JWKS backoff active for '{cache_key}'; serving STALE cached keys");
+                stale.to_vec()
+            }
+            _ => return Err(("jwks_fetch_failed", format!("backoff active for '{cache_key}'"))),
+        }
     } else {
         match fetch_jwks(service, http, JWKS_TIMEOUT_MS).await {
             Ok(bytes) => {
                 let _ = cache.save(&cache_key, encode_entry(now + s.jwks_ttl_secs, &bytes));
                 bytes
             }
-            Err(e) => match decoded {
-                Some((_, stale)) if s.jwks_serve_stale => {
-                    logger::warn!(
-                        "JWKS refetch failed for '{cache_key}'; serving STALE cached keys: {e}"
-                    );
-                    stale.to_vec()
+            Err(e) => {
+                set_jwks_backoff(cache, &cache_key, now);
+                match decoded {
+                    Some((_, stale)) if s.jwks_serve_stale => {
+                        logger::warn!(
+                            "JWKS refetch failed for '{cache_key}'; serving STALE cached keys: {e}"
+                        );
+                        stale.to_vec()
+                    }
+                    _ => return Err(("jwks_fetch_failed", e)),
                 }
-                _ => return Err(("jwks_fetch_failed", e)),
-            },
+            }
         }
     };
 
@@ -1682,6 +1733,10 @@ mod tests {
             check_required_components(&covered, Phase::Response, &s).is_ok(),
             "response signature covering @status should pass the component check"
         );
+        let at_expiry = NOW + JWKS_BACKOFF_TTL_SECS;
+        assert!(!jwks_in_backoff(&cache, endpoint, at_expiry), "at expiry: backoff cleared");
+        let after = NOW + JWKS_BACKOFF_TTL_SECS + 1;
+        assert!(!jwks_in_backoff(&cache, endpoint, after), "after expiry: backoff cleared");
     }
 
     /// rejectStatusCode must be in [400, 599]; values outside that range must fail closed.
