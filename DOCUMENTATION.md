@@ -16,7 +16,8 @@ Supply-chain provenance for MCP — verifies that an upstream MCP server is an a
    - [Mode C — Vault-bound key](#mode-c--vault-bound-key)
 5. [Key source modes](#key-source-modes)
 6. [Signature mechanisms](#signature-mechanisms)
-7. [Examples](#examples)
+7. [Policy ordering and path rewrites](#policy-ordering-and-path-rewrites)
+8. [Examples](#examples)
    - [Mode A — Pinned PEM, RFC 9421](#mode-a--pinned-pem-rfc-9421)
    - [Mode B — JWKS URL with key rotation](#mode-b--jwks-url-with-key-rotation)
    - [Mode C — Vault-bound key](#mode-c--vault-bound-key-example)
@@ -24,9 +25,9 @@ Supply-chain provenance for MCP — verifies that an upstream MCP server is an a
    - [JWS fallback mechanism](#jws-fallback-mechanism)
    - [Verify request instead of response](#verify-request-instead-of-response)
    - [Safe rollout with observe mode](#safe-rollout-with-observe-mode)
-8. [Signing a server (publisher side)](#signing-a-server-publisher-side)
-9. [Build and publish](#build-and-publish)
-10. [Troubleshooting](#troubleshooting)
+9. [Signing a server (publisher side)](#signing-a-server-publisher-side)
+10. [Build and publish](#build-and-publish)
+11. [Troubleshooting](#troubleshooting)
 
 ---
 
@@ -169,6 +170,25 @@ The JWS payload must contain:
 ### Auto
 
 Prefer RFC 9421 when `Signature-Input` / `Signature` headers are present; fall back to the JWS header otherwise. Useful during a migration period when publishers are transitioning between mechanisms.
+
+---
+
+## Policy ordering and path rewrites
+
+`@path` and `@authority` in RFC 9421 signatures are taken from the request **as the gateway sees it**. If another policy or the API's base path configuration rewrites the path or `Host` header **before** this policy runs, the publisher's signature (computed over the original values) will not verify.
+
+**Ordering requirement:** apply this policy **before** any policy that rewrites the request path or `Host` header.
+
+> **Base path note:** if the API instance has a base path (e.g. `/api/v1`), `@path` in the gateway context includes that base path. Publishers must sign the full path as seen by the gateway — for example `/api/v1/mcp/tools/list`, not `/mcp/tools/list`.
+
+### RFC 9421 component sensitivity to rewrites
+
+| Component | Value source | Affected by rewrites? |
+|---|---|---|
+| `@method` | HTTP method | No |
+| `@path` | Full request path at gateway | Yes — apply before path rewrites |
+| `@authority` | `Host` header | Yes — apply before host rewrites |
+| `@status` | Response status | No |
 
 ---
 
