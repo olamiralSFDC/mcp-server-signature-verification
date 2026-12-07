@@ -87,6 +87,13 @@ enum Mechanism {
     Auto,
 }
 
+/// Which HTTP exchange phase is being verified — determines built-in minimum covered components.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Phase {
+    Request,
+    Response,
+}
+
 /// Effective settings resolved once from Config (defaults applied), so the hot path is cheap.
 struct Settings {
     mechanism: Mechanism,
@@ -102,6 +109,9 @@ struct Settings {
     jwks_ttl_secs: i64,
     /// Mode B: if a refetch fails but a stale copy is cached, use it rather than fail.
     jwks_serve_stale: bool,
+    /// RFC 9421 minimum covered components per phase. When empty the per-phase built-in
+    /// minimums apply: ["@method","@path"] for requests, ["@status"] for responses.
+    required_components: Vec<String>,
 }
 
 impl Settings {
@@ -206,6 +216,7 @@ impl Settings {
             reject_status,
             jwks_ttl_secs: config.jwks_cache_ttl_seconds.unwrap_or(3600),
             jwks_serve_stale: config.jwks_serve_stale_on_error.unwrap_or(false),
+            required_components: config.required_components.clone().unwrap_or_default(),
         })
     }
 }
@@ -238,7 +249,10 @@ fn parse_header(token: &str, s: &Settings) -> std::result::Result<Parsed, Verdic
         .map_err(|e| Verdict::Rejected("malformed_jws", format!("header parse failed: {e:?}")))?;
     let alg = headers.get("alg").and_then(|v| v.as_str()).unwrap_or_default().to_string();
     if alg.is_empty() {
-        return Err(Verdict::Rejected("missing_alg", "JWS header has no 'alg'".to_string()));
+        return Err(Verdict::Rejected(
+            "missing_alg",
+            "JWS header has no 'alg'".to_string(),
+        ));
     }
     if !s.allowed_algorithms.iter().any(|a| a == &alg) {
         return Err(Verdict::Rejected("alg_not_allowed", format!("alg '{alg}' not in allowlist")));
@@ -249,8 +263,16 @@ fn parse_header(token: &str, s: &Settings) -> std::result::Result<Parsed, Verdic
             format!("alg '{alg}' not supported by the signature validator"),
         )
     })?;
-    let kid = headers.get("kid").and_then(|v| v.as_str()).map(String::from);
-    Ok(Parsed { alg, sig_alg, key_len, kid })
+    let kid = headers
+        .get("kid")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    Ok(Parsed {
+        alg,
+        sig_alg,
+        key_len,
+        kid,
+    })
 }
 
 /// Candidate trusted publishers for a presented signature, by kid + alg. Mechanism-agnostic:
@@ -339,7 +361,10 @@ fn verify_with_pem(
                 ),
                 None => KeyOutcome::Reject(
                     "missing_publisher_claim",
-                    format!("no '{}' claim in signed payload", s.required_publisher_claim),
+                    format!(
+                        "no '{}' claim in signed payload",
+                        s.required_publisher_claim
+                    ),
                 ),
             }
         }
@@ -471,9 +496,12 @@ async fn resolve_jwks_pem(
     };
 
     let jwks = Jwks::parse(&body).map_err(|e| ("jwks_parse_failed", e))?;
-    let key = jwks
-        .select(kid)
-        .ok_or_else(|| ("jwks_no_matching_key", format!("no usable JWK for kid={kid:?}")))?;
+    let key = jwks.select(kid).ok_or_else(|| {
+        (
+            "jwks_no_matching_key",
+            format!("no usable JWK for kid={kid:?}"),
+        )
+    })?;
     jwk::jwk_to_pem(key).map_err(|e| ("jwk_convert_failed", e))
 }
 
@@ -514,11 +542,58 @@ async fn verify_jws_async(
             KeyOutcome::Trusted(n) => return Verdict::Trusted(n),
             KeyOutcome::Reject(code, d) => return Verdict::Rejected(code, d),
             KeyOutcome::TryNext(e) => {
-                last = ("invalid_signature", format!("signature did not verify ({e:?})"))
+                last = (
+                    "invalid_signature",
+                    format!("signature did not verify ({e:?})"),
+                )
             }
         }
     }
     Verdict::Rejected(last.0, last.1)
+}
+
+/// Built-in per-phase minimum covered components when none are configured.
+fn default_required_components(phase: Phase) -> &'static [&'static str] {
+    match phase {
+        Phase::Request => &["@method", "@path"],
+        Phase::Response => &["@status"],
+    }
+}
+
+/// Check that the parsed RFC 9421 covered-component list satisfies the minimum required set.
+///
+/// When `s.required_components` is non-empty it is used as-is. When empty the per-phase built-in
+/// minimums apply:
+///   • Request  → `["@method", "@path"]`
+///   • Response → `["@status"]`
+///
+/// Returns `Ok(())` when all required components are present, or `Err(Verdict::Rejected(...))`
+/// with the `missing_required_component` reason code for the first missing entry.
+fn check_required_components(
+    covered: &[String],
+    phase: Phase,
+    s: &Settings,
+) -> std::result::Result<(), Verdict> {
+    if !s.required_components.is_empty() {
+        for req in &s.required_components {
+            if !covered.iter().any(|c| c == req) {
+                return Err(Verdict::Rejected(
+                    "missing_required_component",
+                    format!("signature does not cover required component: {req}"),
+                ));
+            }
+        }
+    } else {
+        for req in default_required_components(phase) {
+            if !covered.iter().any(|c| c.as_str() == *req) {
+                return Err(Verdict::Rejected(
+                    "missing_required_component",
+                    format!("signature does not cover required component: {req}"),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// RFC 9421 mechanism (primary): verify an HTTP Message Signature presented via the
@@ -530,6 +605,7 @@ async fn verify_rfc9421_async(
     sig_input: &str,
     signature: &str,
     ctx: &rfc9421::MessageCtx<'_>,
+    phase: Phase,
     s: &Settings,
     now: i64,
     http: &HttpClient,
@@ -539,6 +615,10 @@ async fn verify_rfc9421_async(
         Ok(s) => s,
         Err(e) => return Verdict::Rejected("malformed_signature", format!("{e:?}")),
     };
+    // Minimum covered-component check (RFC 9421 §7.2 / issue #3).
+    if let Err(v) = check_required_components(&sig.covered, phase, s) {
+        return v;
+    }
     // Algorithm: taken from the alg param, enforced against the policy allowlist (anti-downgrade).
     let alg_str = match &sig.alg {
         Some(a) => a.clone(),
@@ -547,7 +627,10 @@ async fn verify_rfc9421_async(
         }
     };
     if !s.allowed_algorithms.iter().any(|a| a == &alg_str) {
-        return Verdict::Rejected("alg_not_allowed", format!("alg '{alg_str}' not in allowlist"));
+        return Verdict::Rejected(
+            "alg_not_allowed",
+            format!("alg '{alg_str}' not in allowlist"),
+        );
     }
     let alg = match rfc9421::alg_from_str(&alg_str) {
         Some(a) => a,
@@ -596,7 +679,10 @@ async fn verify_rfc9421_async(
     if cands.is_empty() {
         return Verdict::Rejected(
             "no_trusted_publisher",
-            format!("no trusted publisher matches kid={:?} alg={alg_str}", sig.keyid),
+            format!(
+                "no trusted publisher matches kid={:?} alg={alg_str}",
+                sig.keyid
+            ),
         );
     }
     let mut last: (&'static str, String) =
@@ -656,6 +742,7 @@ struct Presented<'a> {
 async fn evaluate_async(
     p: Presented<'_>,
     phase: &str,
+    phase_enum: Phase,
     s: &Settings,
     http: &HttpClient,
     cache: &dyn Cache,
@@ -671,6 +758,7 @@ async fn evaluate_async(
                     p.sig_input.as_deref().unwrap(),
                     p.signature.as_deref().unwrap(),
                     &p.ctx,
+                    phase_enum,
                     s,
                     now_unix(),
                     http,
@@ -697,6 +785,7 @@ async fn evaluate_async(
                     p.sig_input.as_deref().unwrap(),
                     p.signature.as_deref().unwrap(),
                     &p.ctx,
+                    phase_enum,
                     s,
                     now_unix(),
                     http,
@@ -708,7 +797,10 @@ async fn evaluate_async(
             } else {
                 Verdict::Rejected(
                     "signature_absent",
-                    format!("no RFC 9421 fields and no '{}' header on {phase}", s.signature_header),
+                    format!(
+                        "no RFC 9421 fields and no '{}' header on {phase}",
+                        s.signature_header
+                    ),
                 )
             }
         }
@@ -753,8 +845,13 @@ async fn request_filter(
         status: None,
         headers: &hdr,
     };
-    let presented = Presented { jws, sig_input, signature, ctx };
-    match evaluate_async(presented, "request", s, http, cache).await {
+    let presented = Presented {
+        jws,
+        sig_input,
+        signature,
+        ctx,
+    };
+    match evaluate_async(presented, "request", Phase::Request, s, http, cache).await {
         // Detail is logged (logger::warn in decide), never returned to the caller — avoid
         // leaking internal verification detail across the trust boundary.
         Some((code, _detail)) => Flow::Break(
@@ -786,8 +883,15 @@ async fn response_filter(rs: ResponseState, s: &Settings, http: &HttpClient, cac
         status: Some(status),
         headers: &hdr,
     };
-    let presented = Presented { jws, sig_input, signature, ctx };
-    if let Some((code, _detail)) = evaluate_async(presented, "response", s, http, cache).await {
+    let presented = Presented {
+        jws,
+        sig_input,
+        signature,
+        ctx,
+    };
+    if let Some((code, _detail)) =
+        evaluate_async(presented, "response", Phase::Response, s, http, cache).await
+    {
         hs.send_response(
             Response::new(s.reject_status)
                 .with_headers(vec![("Content-Type".to_string(), "application/json".to_string())])
@@ -895,6 +999,7 @@ mod tests {
             reject_status: 403,
             jwks_ttl_secs: 3600,
             jwks_serve_stale: false,
+            required_components: vec![],
         }
     }
 
@@ -907,6 +1012,7 @@ mod tests {
             jwks_cache_ttl_seconds: None,
             jwks_serve_stale_on_error: None,
             reject_status_code: None,
+            required_components: None,
             required_publisher_claim: None,
             signature_header: None,
             trusted_publishers: Some(vec![TrustedPublishers0Config {
@@ -1012,7 +1118,13 @@ mod tests {
 
     #[test]
     fn rejects_publisher_claim_mismatch() {
-        let tok = sign(TRUSTED_PRIV, Some("evilcorp"), Some("pub-key-1"), Some(NOW + 3600), None);
+        let tok = sign(
+            TRUSTED_PRIV,
+            Some("evilcorp"),
+            Some("pub-key-1"),
+            Some(NOW + 3600),
+            None,
+        );
         match verify_token(&tok, &settings(), NOW) {
             Verdict::Rejected(code, _) => assert_eq!(code, "publisher_mismatch"),
             v => panic!("expected publisher_mismatch, got {:?}", v),
@@ -1021,7 +1133,13 @@ mod tests {
 
     #[test]
     fn rejects_missing_publisher_claim() {
-        let tok = sign(TRUSTED_PRIV, None, Some("pub-key-1"), Some(NOW + 3600), None);
+        let tok = sign(
+            TRUSTED_PRIV,
+            None,
+            Some("pub-key-1"),
+            Some(NOW + 3600),
+            None,
+        );
         match verify_token(&tok, &settings(), NOW) {
             Verdict::Rejected(code, _) => assert_eq!(code, "missing_publisher_claim"),
             v => panic!("expected missing_publisher_claim, got {:?}", v),
@@ -1071,7 +1189,10 @@ mod tests {
     fn config_rejects_no_key_source() {
         let mut c = cfg_one_pinned(None, None);
         c.trusted_publishers.as_mut().unwrap()[0].public_key_pem = None;
-        assert!(Settings::from(&c).is_err(), "neither pem nor jwksUrl must fail closed");
+        assert!(
+            Settings::from(&c).is_err(),
+            "neither pem nor jwksUrl must fail closed"
+        );
     }
 
     #[test]
@@ -1092,16 +1213,25 @@ mod tests {
     #[test]
     fn config_accepts_mixed_pinned_and_jwks() {
         let mut c = cfg_one_pinned(None, None); // first publisher = pinned PEM
-        c.trusted_publishers.as_mut().unwrap().push(TrustedPublishers0Config {
-            name: "okta".into(),
-            jwks_url: Some(svc("https://okta.example.com/jwks")),
-            kid: Some("okta-1".into()),
-            alg: None,
-            public_key_pem: None,
-        });
+        c.trusted_publishers
+            .as_mut()
+            .unwrap()
+            .push(TrustedPublishers0Config {
+                name: "okta".into(),
+                jwks_url: Some(svc("https://okta.example.com/jwks")),
+                kid: Some("okta-1".into()),
+                alg: None,
+                public_key_pem: None,
+            });
         let s = Settings::from(&c).expect("mixed pinned + jwks is valid");
-        assert!(matches!(s.trusted[0].source, KeySource::Pinned(_)), "first must be pinned");
-        assert!(matches!(s.trusted[1].source, KeySource::Jwks(_)), "second must be jwks");
+        assert!(
+            matches!(s.trusted[0].source, KeySource::Pinned(_)),
+            "first must be pinned"
+        );
+        assert!(
+            matches!(s.trusted[1].source, KeySource::Jwks(_)),
+            "second must be jwks"
+        );
     }
 
     /// Mode C: a top-level vault-bound key (vaultPublisherKeyPem) is merged in as a trusted
@@ -1130,14 +1260,20 @@ mod tests {
         let mut c = cfg_one_pinned(None, None);
         c.trusted_publishers = None;
         c.vault_publisher_key_pem = Some(TRUSTED_PUB.to_string()); // name missing
-        assert!(Settings::from(&c).is_err(), "vault key without name must fail closed");
+        assert!(
+            Settings::from(&c).is_err(),
+            "vault key without name must fail closed"
+        );
     }
 
     #[test]
     fn config_no_publisher_at_all_fails() {
         let mut c = cfg_one_pinned(None, None);
         c.trusted_publishers = None; // and no vault key
-        assert!(Settings::from(&c).is_err(), "no array + no vault key must fail closed");
+        assert!(
+            Settings::from(&c).is_err(),
+            "no array + no vault key must fail closed"
+        );
     }
 
     /// The 'auto' and 'rfc9421'/'jws'/observe mechanism strings must all resolve (config guard).
@@ -1153,13 +1289,20 @@ mod tests {
         // invalid mechanism must fail closed
         let mut bad = cfg_one_pinned(None, None);
         bad.mechanism = Some("sms".into());
-        assert!(Settings::from(&bad).is_err(), "unknown mechanism must fail closed");
+        assert!(
+            Settings::from(&bad).is_err(),
+            "unknown mechanism must fail closed"
+        );
     }
 
     #[test]
     fn observe_mode_does_not_reject() {
         assert_eq!(
-            decide(Verdict::Rejected("signature_absent", "x".into()), "request", false),
+            decide(
+                Verdict::Rejected("signature_absent", "x".into()),
+                "request",
+                false
+            ),
             None
         );
     }
@@ -1271,7 +1414,80 @@ mod tests {
         let (exp, got) = decode_entry(&enc).unwrap();
         assert_eq!(exp, 1_800_000_123);
         assert_eq!(got, body);
-        assert!(decode_entry(&[0u8; 4]).is_none(), "too-short entry must be rejected");
+        assert!(
+            decode_entry(&[0u8; 4]).is_none(),
+            "too-short entry must be rejected"
+        );
+    }
+
+    // ---- RFC 9421 minimum covered-component checks (issue #3) ----
+
+    /// A Settings fixture that uses the RFC 9421 mechanism with one pinned EC publisher.
+    fn settings_rfc9421() -> Settings {
+        Settings {
+            mechanism: Mechanism::Rfc9421,
+            verify_request: true,
+            verify_response: true,
+            signature_header: "X-MCP-Server-Signature".into(),
+            allowed_algorithms: vec![
+                "ecdsa-p256-sha256".into(),
+                "ecdsa-p384-sha384".into(),
+                "rsa-pss-sha512".into(),
+                "ES256".into(),
+                "RS256".into(),
+            ],
+            required_publisher_claim: "publisher".into(),
+            trusted: vec![TrustedPublisher {
+                name: "acme-publisher".into(),
+                kid: Some("pub-key-1".into()),
+                alg: Some("ecdsa-p256-sha256".into()),
+                source: KeySource::Pinned(TRUSTED_PUB.to_string()),
+            }],
+            enforce: true,
+            reject_status: 403,
+            jwks_ttl_secs: 3600,
+            jwks_serve_stale: false,
+            required_components: vec![],
+        }
+    }
+
+    /// Request signature covering only an unrelated header (not @method, @path) → rejected.
+    #[test]
+    fn rfc9421_request_missing_method_and_path_is_rejected() {
+        let covered = vec!["content-type".to_string()];
+        let s = settings_rfc9421();
+        match check_required_components(&covered, Phase::Request, &s) {
+            Err(Verdict::Rejected(code, detail)) => {
+                assert_eq!(code, "missing_required_component");
+                assert!(
+                    detail.contains("@method"),
+                    "detail should name the missing component, got: {detail}"
+                );
+            }
+            other => panic!("expected Rejected(missing_required_component), got {other:?}"),
+        }
+    }
+
+    /// Request signature covering @method and @path → passes the component check.
+    #[test]
+    fn rfc9421_request_with_method_and_path_passes_component_check() {
+        let covered = vec!["@method".to_string(), "@path".to_string()];
+        let s = settings_rfc9421();
+        assert!(
+            check_required_components(&covered, Phase::Request, &s).is_ok(),
+            "signature covering @method + @path should pass the component check"
+        );
+    }
+
+    /// Response signature covering only @status → passes the component check.
+    #[test]
+    fn rfc9421_response_with_status_passes_component_check() {
+        let covered = vec!["@status".to_string()];
+        let s = settings_rfc9421();
+        assert!(
+            check_required_components(&covered, Phase::Response, &s).is_ok(),
+            "response signature covering @status should pass the component check"
+        );
     }
 
     /// rejectStatusCode must be in [400, 599]; values outside that range must fail closed.
