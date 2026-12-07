@@ -589,8 +589,27 @@ async fn resolve_jwks_pem(
     } else {
         match fetch_jwks(service, http, JWKS_TIMEOUT_MS).await {
             Ok(bytes) => {
-                let _ = cache.save(&cache_key, encode_entry(now + s.jwks_ttl_secs, &bytes));
-                bytes
+                // Parse BEFORE caching: a malformed 200 response must NOT pollute the cache.
+                match Jwks::parse(&bytes) {
+                    Ok(_) => {
+                        let _ =
+                            cache.save(&cache_key, encode_entry(now + s.jwks_ttl_secs, &bytes));
+                        bytes
+                    }
+                    Err(parse_err) => {
+                        set_jwks_backoff(cache, &cache_key, now);
+                        match decoded {
+                            Some((_, stale)) if s.jwks_serve_stale => {
+                                logger::warn!(
+                                    "JWKS response from '{cache_key}' is not valid JWKS \
+                                     (parse error: {parse_err}); serving STALE cached keys"
+                                );
+                                stale.to_vec()
+                            }
+                            _ => return Err(("jwks_parse_failed", parse_err)),
+                        }
+                    }
+                }
             }
             Err(e) => {
                 set_jwks_backoff(cache, &cache_key, now);
