@@ -175,6 +175,13 @@ impl Settings {
             "auto" => Mechanism::Auto,
             other => return Err(anyhow!("Invalid mechanism value: {other}")),
         };
+        let reject_status = config.reject_status_code.unwrap_or(403) as u32;
+        if reject_status < 400 || reject_status > 599 {
+            return Err(anyhow!(
+                "rejectStatusCode must be between 400 and 599, got {}",
+                reject_status
+            ));
+        }
         Ok(Settings {
             mechanism,
             verify_request,
@@ -198,7 +205,7 @@ impl Settings {
                 .unwrap_or_else(|| "publisher".to_string()),
             trusted,
             enforce,
-            reject_status: config.reject_status_code.unwrap_or(403) as u32,
+            reject_status,
             jwks_ttl_secs: config.jwks_cache_ttl_seconds.unwrap_or(3600),
             jwks_serve_stale: config.jwks_serve_stale_on_error.unwrap_or(false),
         })
@@ -1383,5 +1390,33 @@ mod tests {
             decode_entry(&[0u8; 4]).is_none(),
             "too-short entry must be rejected"
         );
+    }
+
+    /// rejectStatusCode must be in [400, 599]; values outside that range must fail closed.
+    /// Also verifies that valid boundary and interior values are accepted.
+    #[test]
+    fn config_reject_status_code_range_validation() {
+        // Values that must be rejected.
+        for bad in [200i64, -1, 600] {
+            // Config stores the field as Option<i64> (generated from integer schema).
+            let mut c = cfg_one_pinned(None, None);
+            c.reject_status_code = Some(bad);
+            assert!(
+                Settings::from(&c).is_err(),
+                "rejectStatusCode {bad} should be rejected (out of 400-599 range)"
+            );
+        }
+        // Values that must be accepted.
+        for good in [400i64, 401, 403, 500, 599] {
+            let mut c = cfg_one_pinned(None, None);
+            c.reject_status_code = Some(good);
+            let s = Settings::from(&c)
+                .unwrap_or_else(|e| panic!("rejectStatusCode {good} should be accepted: {e}"));
+            assert_eq!(s.reject_status, good as u32);
+        }
+        // Default (None) must resolve to 403 without error.
+        let c = cfg_one_pinned(None, None);
+        let s = Settings::from(&c).expect("default rejectStatusCode (403) must be valid");
+        assert_eq!(s.reject_status, 403);
     }
 }
