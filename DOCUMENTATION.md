@@ -9,7 +9,7 @@ Supply-chain provenance for MCP — verifies that an upstream MCP server is an a
 1. [Overview](#overview)
 2. [How it works](#how-it-works)
 3. [Prerequisites](#prerequisites)
-4. [Configuration reference](#configuration-reference)
+4. [Configuration](#configuration)
    - [Top-level fields](#top-level-fields)
    - [Trusted publisher fields](#trusted-publisher-fields)
    - [Mode B — JWKS tuning](#mode-b--jwks-tuning)
@@ -28,6 +28,7 @@ Supply-chain provenance for MCP — verifies that an upstream MCP server is an a
 9. [Signing a server (publisher side)](#signing-a-server-publisher-side)
 10. [Build and publish](#build-and-publish)
 11. [Troubleshooting](#troubleshooting)
+12. [FAQ & See Also](#faq--see-also)
 
 ---
 
@@ -77,7 +78,7 @@ No other policies are required before this one. It operates independently of JWT
 
 ---
 
-## Configuration reference
+## Configuration
 
 ### Top-level fields
 
@@ -85,19 +86,19 @@ No other policies are required before this one. It operates independently of JWT
 |---|---|---|---|
 | `verifyRequest` | boolean | `false` | Verify the signature on the **inbound request**. Use when the signed party is on the request side (e.g. a publisher onboarding assertion). |
 | `verifyResponse` | boolean | `true` | Verify the signature on the **upstream response**. The standard case: the MCP server proves its provenance on every response. |
-| `mechanism` | `rfc9421` \| `jws` \| `auto` | `rfc9421` | Signature mechanism. See [Signature mechanisms](#signature-mechanisms). |
+| `mechanism` | `rfc9421` \| `jws` \| `auto` | `rfc9421` | Signature mechanism. `rfc9421` = IETF HTTP Message Signatures (standards-conformant, default). `jws` = compact JWS in a header (fallback). `auto` = prefer RFC 9421, fall back to JWS. See [Signature mechanisms](#signature-mechanisms). |
 | `signatureHeader` | string | `X-MCP-Server-Signature` | HTTP header name carrying the compact JWS (`mechanism=jws` or `auto`). |
-| `allowedAlgorithms` | string[] | `["ecdsa-p256-sha256","ecdsa-p384-sha384","rsa-pss-sha512","ES256","RS256"]` | Accepted algorithm identifiers. The presented algorithm must be in this list (anti-downgrade protection). |
-| `requiredPublisherClaim` | string | `publisher` | JWS payload claim that names the publisher, matched against `trustedPublishers[].name`. |
-| `trustedPublishers` | array | `[]` | Allowlist of trusted publishers. See [Trusted publisher fields](#trusted-publisher-fields). |
-| `jwksCacheTtlSeconds` | integer | `3600` | JWKS cache TTL in seconds (Mode B only). |
-| `jwksServeStaleOnError` | boolean | `false` | If `true`, serve stale cached keys when a JWKS refetch fails. See [Mode B](#mode-b--jwks-tuning). |
-| `vaultPublisherName` | string | — | Publisher name for the vault-bound key (Mode C). Required if `vaultPublisherKeyPem` is set. |
-| `vaultPublisherKid` | string | — | Optional `kid` for the vault-bound key (Mode C). |
-| `vaultPublisherAlg` | string | — | Optional algorithm for the vault-bound key (Mode C). |
-| `vaultPublisherKeyPem` | string | — | SPKI PEM public key as a top-level sensitive field for vault binding (Mode C). See [Mode C](#mode-c--vault-bound-key). |
-| `enforcement` | `enforce` \| `observe` | `enforce` | `enforce` = reject on failure (fail-closed). `observe` = log the violation but allow. |
-| `rejectStatusCode` | integer | `403` | HTTP status returned on a rejected, enforced verification. |
+| `allowedAlgorithms` | string[] | `["ecdsa-p256-sha256","ecdsa-p384-sha384","rsa-pss-sha512","ES256","RS256"]` | Accepted algorithm identifiers. The presented algorithm must be in this list (anti-downgrade protection). For RFC 9421 use the HTTP Signature Algorithm names; for JWS use the `alg` header values. |
+| `requiredPublisherClaim` | string | `"publisher"` | JWS payload claim (or RFC 9421 `keyid` parameter) that names the publisher, matched against `trustedPublishers[].name`. |
+| `trustedPublishers` | array | `[]` | Allowlist of trusted publishers. Each entry configures one publisher's key source. See [Trusted publisher fields](#trusted-publisher-fields). |
+| `jwksCacheTtlSeconds` | integer | `3600` | JWKS cache TTL in seconds (Mode B only). How long a fetched JWKS document is reused before a refetch. |
+| `jwksServeStaleOnError` | boolean | `false` | If `true`, serve stale cached keys when a JWKS refetch fails instead of failing. See [Mode B — JWKS tuning](#mode-b--jwks-tuning). |
+| `vaultPublisherName` | string | — | Publisher name for the vault-bound key (Mode C). Required when `vaultPublisherKeyPem` is set. Matched against the signature's publisher claim. |
+| `vaultPublisherKid` | string | — | Optional `kid` for the vault-bound key (Mode C). Used to match the signature's `kid`. |
+| `vaultPublisherAlg` | string | — | Optional algorithm constraint for the vault-bound key (Mode C). |
+| `vaultPublisherKeyPem` | string | — | SPKI PEM public key for one publisher, resolved from Anypoint Secrets Manager or an external vault at init (Mode C). Mark as "Use a stored secret" in the API Manager UI. See [Mode C — Vault-bound key](#mode-c--vault-bound-key). |
+| `enforcement` | `enforce` \| `observe` | `enforce` | `enforce` = reject on signature failure (fail-closed). `observe` = log the violation but allow the request through (for staged rollout). |
+| `rejectStatusCode` | integer | `403` | HTTP status returned when enforcement rejects a request. |
 
 > **At least one of `verifyRequest` / `verifyResponse` must be `true`**, and at least one trusted publisher must be configured (via `trustedPublishers` or `vaultPublisherKeyPem`). The policy fails to load otherwise.
 
@@ -107,17 +108,17 @@ Each entry in `trustedPublishers` configures one trusted publisher. Supply exact
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `name` | string | Yes | Publisher identifier. Matched against the `requiredPublisherClaim` in the signature payload. |
-| `kid` | string | No | Key ID. For Mode A, restricts which key this entry matches when the signature carries a `kid`. For Mode B, used to select the key from the JWKS document. |
-| `alg` | string | No | Expected algorithm. When set, the signature's algorithm must match. |
-| `publicKeyPem` | string | Mode A | SPKI PEM-encoded public key. Mutually exclusive with `jwksUrl`. |
-| `jwksUrl` | string | Mode B | URL of a JWKS endpoint. Keys are fetched, cached for `jwksCacheTtlSeconds`, and selected by `kid`. Mutually exclusive with `publicKeyPem`. |
+| `name` | string | Yes | Publisher identifier. Matched against the `requiredPublisherClaim` in the signature payload. Must be unique across the publisher list. |
+| `kid` | string | No | Key ID. For Mode A, restricts which key this entry matches when the signature carries a `kid`. For Mode B, used to select the specific key from the JWKS document by `kid`. |
+| `alg` | string | No | Expected algorithm. When set, the signature's `alg` must match this value in addition to being in `allowedAlgorithms`. Provides per-publisher algorithm pinning. |
+| `publicKeyPem` | string | Mode A | SPKI PEM-encoded public key for this publisher. Mutually exclusive with `jwksUrl`. Embedded in config; rotation requires a policy redeployment. |
+| `jwksUrl` | string | Mode B | URL of a JWKS endpoint. Keys are fetched at first use, cached for `jwksCacheTtlSeconds`, and selected by `kid`. Mutually exclusive with `publicKeyPem`. |
 
 ### Mode B — JWKS tuning
 
 | Field | Default | Description |
 |---|---|---|
-| `jwksCacheTtlSeconds` | `3600` | How long (seconds) to cache a fetched JWKS document before refetching. |
+| `jwksCacheTtlSeconds` | `3600` | How long (seconds) to cache a fetched JWKS document before refetching. Set lower to pick up key rotations faster; set higher to reduce network traffic and tolerate JWKS endpoint outages. |
 | `jwksServeStaleOnError` | `false` | When a refetch fails (network error or non-200 response) and an expired copy is cached: `false` = fail-closed (the enforce/observe switch applies); `true` = serve the stale keys and log a warning (availability over strict freshness). |
 
 ### Mode C — Vault-bound key
@@ -156,6 +157,8 @@ Publishers in the same `trustedPublishers` array may mix modes freely.
 **Supported algorithms:** `ecdsa-p256-sha256`, `ecdsa-p384-sha384`, `rsa-pss-sha512`, and others in the `allowedAlgorithms` list.
 
 This is the recommended mechanism — it is standards-conformant, covers HTTP components in the message rather than a separate payload, and provides strong protection against replay and tampering.
+
+> **Response signature component restriction:** Response signatures cannot reference request-derived components (`@method`, `@path`, `@authority`, `@scheme`) in this policy version. These fields are unavailable on the response phase and their RFC 9421 §4.2 request-binding parameter (`;req`) is not yet supported. Response signatures should cover `@status` and `content-digest`.
 
 ### JWS — Compact JSON Web Signature (fallback)
 
@@ -196,107 +199,115 @@ Prefer RFC 9421 when `Signature-Input` / `Signature` headers are present; fall b
 
 ### Mode A — Pinned PEM, RFC 9421
 
-Verify the upstream MCP server's response using a pinned EC public key:
+Verify the upstream MCP server's response using a pinned EC public key. This is the simplest configuration — no external dependencies at runtime:
 
-```json
-{
-  "verifyRequest": false,
-  "verifyResponse": true,
-  "mechanism": "rfc9421",
-  "allowedAlgorithms": ["ecdsa-p256-sha256"],
-  "enforcement": "enforce",
-  "rejectStatusCode": 403,
-  "trustedPublishers": [
-    {
-      "name": "acme-mcp-server",
-      "kid": "pub-key-1",
-      "alg": "ecdsa-p256-sha256",
-      "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0C...\n-----END PUBLIC KEY-----"
-    }
-  ]
-}
+```yaml
+- policyRef:
+    name: mcp-server-signature-verification-flex
+  config:
+    verifyRequest: false
+    verifyResponse: true
+    mechanism: rfc9421
+    allowedAlgorithms:
+      - ecdsa-p256-sha256
+    enforcement: enforce
+    rejectStatusCode: 403
+    trustedPublishers:
+      - name: acme-mcp-server
+        kid: pub-key-1
+        alg: ecdsa-p256-sha256
+        publicKeyPem: |
+          -----BEGIN PUBLIC KEY-----
+          MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE...
+          -----END PUBLIC KEY-----
 ```
+
+**When to use:** Development, test environments, or production when the publisher does not rotate keys frequently and the operational overhead of redeploying the policy on key rotation is acceptable.
 
 ### Mode B — JWKS URL with key rotation
 
 Trust a publisher whose keys are published at a JWKS endpoint. Keys are cached for 1 hour and refreshed automatically:
 
-```json
-{
-  "verifyResponse": true,
-  "mechanism": "rfc9421",
-  "enforcement": "enforce",
-  "trustedPublishers": [
-    {
-      "name": "acme-mcp-server",
-      "jwksUrl": "https://keys.acme.example/.well-known/jwks.json"
-    }
-  ],
-  "jwksCacheTtlSeconds": 3600,
-  "jwksServeStaleOnError": false
-}
+```yaml
+- policyRef:
+    name: mcp-server-signature-verification-flex
+  config:
+    verifyResponse: true
+    mechanism: rfc9421
+    enforcement: enforce
+    trustedPublishers:
+      - name: acme-mcp-server
+        jwksUrl: https://keys.acme.example/.well-known/jwks.json
+    jwksCacheTtlSeconds: 3600
+    jwksServeStaleOnError: false
 ```
 
-### Mode C — Vault-bound key
+**When to use:** Production environments where the publisher needs to rotate keys without a gateway redeployment. JWKS-based rotation is automatic: the publisher adds a new key and removes the old one; the policy picks it up when the cache TTL expires.
+
+### Mode C — Vault-bound key {#mode-c--vault-bound-key-example}
 
 Bind the public key to a secret in Anypoint Secrets Manager. In API Manager, set `vaultPublisherKeyPem` to "Use a stored secret":
 
-```json
-{
-  "verifyResponse": true,
-  "mechanism": "rfc9421",
-  "enforcement": "enforce",
-  "vaultPublisherName": "acme-mcp-server",
-  "vaultPublisherKid": "pub-key-1",
-  "vaultPublisherAlg": "ecdsa-p256-sha256",
-  "vaultPublisherKeyPem": "<resolved from vault at init>"
-}
+```yaml
+- policyRef:
+    name: mcp-server-signature-verification-flex
+  config:
+    verifyResponse: true
+    mechanism: rfc9421
+    enforcement: enforce
+    vaultPublisherName: acme-mcp-server
+    vaultPublisherKid: pub-key-1
+    vaultPublisherAlg: ecdsa-p256-sha256
+    vaultPublisherKeyPem: "<resolved from vault at init>"
 ```
+
+**When to use:** Connected mode deployments where keys are managed in Anypoint Secrets Manager or an external vault (HashiCorp Vault, AWS Secrets Manager). The key is never stored in the policy config file — the gateway resolves it at startup.
 
 ### Multiple trusted publishers
 
 Trust multiple publishers in the same policy instance. Each can use a different key source and algorithm:
 
-```json
-{
-  "verifyResponse": true,
-  "mechanism": "auto",
-  "enforcement": "enforce",
-  "trustedPublishers": [
-    {
-      "name": "internal-mcp-server",
-      "kid": "pub-key-1",
-      "alg": "ecdsa-p256-sha256",
-      "publicKeyPem": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----"
-    },
-    {
-      "name": "partner-mcp-server",
-      "jwksUrl": "https://keys.partner.example/.well-known/jwks.json"
-    }
-  ]
-}
+```yaml
+- policyRef:
+    name: mcp-server-signature-verification-flex
+  config:
+    verifyResponse: true
+    mechanism: auto
+    enforcement: enforce
+    trustedPublishers:
+      - name: internal-mcp-server
+        kid: pub-key-1
+        alg: ecdsa-p256-sha256
+        publicKeyPem: |
+          -----BEGIN PUBLIC KEY-----
+          ...
+          -----END PUBLIC KEY-----
+      - name: partner-mcp-server
+        jwksUrl: https://keys.partner.example/.well-known/jwks.json
 ```
 
 ### JWS fallback mechanism
 
 For a publisher that cannot emit RFC 9421 signatures, use a compact JWS in a custom header:
 
-```json
-{
-  "verifyResponse": true,
-  "mechanism": "jws",
-  "signatureHeader": "X-MCP-Server-Signature",
-  "allowedAlgorithms": ["ES256"],
-  "requiredPublisherClaim": "publisher",
-  "enforcement": "enforce",
-  "trustedPublishers": [
-    {
-      "name": "acme-mcp-server",
-      "kid": "pub-key-1",
-      "publicKeyPem": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----"
-    }
-  ]
-}
+```yaml
+- policyRef:
+    name: mcp-server-signature-verification-flex
+  config:
+    verifyResponse: true
+    mechanism: jws
+    signatureHeader: X-MCP-Server-Signature
+    allowedAlgorithms:
+      - ES256
+    requiredPublisherClaim: publisher
+    enforcement: enforce
+    trustedPublishers:
+      - name: acme-mcp-server
+        kid: pub-key-1
+        publicKeyPem: |
+          -----BEGIN PUBLIC KEY-----
+          ...
+          -----END PUBLIC KEY-----
 ```
 
 The JWS payload must include `{ "publisher": "acme-mcp-server", "exp": <unix timestamp> }`.
@@ -305,41 +316,40 @@ The JWS payload must include `{ "publisher": "acme-mcp-server", "exp": <unix tim
 
 Verify a signed assertion on the inbound request (e.g. an onboarding call where the caller presents a publisher credential):
 
-```json
-{
-  "verifyRequest": true,
-  "verifyResponse": false,
-  "mechanism": "jws",
-  "signatureHeader": "X-Publisher-Assertion",
-  "enforcement": "enforce",
-  "trustedPublishers": [
-    {
-      "name": "acme-mcp-server",
-      "publicKeyPem": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----"
-    }
-  ]
-}
+```yaml
+- policyRef:
+    name: mcp-server-signature-verification-flex
+  config:
+    verifyRequest: true
+    verifyResponse: false
+    mechanism: jws
+    signatureHeader: X-Publisher-Assertion
+    enforcement: enforce
+    trustedPublishers:
+      - name: acme-mcp-server
+        publicKeyPem: |
+          -----BEGIN PUBLIC KEY-----
+          ...
+          -----END PUBLIC KEY-----
 ```
 
 ### Safe rollout with observe mode
 
 Validate the configuration against real traffic before enforcing. All calls pass through; violations are logged:
 
-```json
-{
-  "verifyResponse": true,
-  "mechanism": "rfc9421",
-  "enforcement": "observe",
-  "trustedPublishers": [
-    {
-      "name": "acme-mcp-server",
-      "jwksUrl": "https://keys.acme.example/.well-known/jwks.json"
-    }
-  ]
-}
+```yaml
+- policyRef:
+    name: mcp-server-signature-verification-flex
+  config:
+    verifyResponse: true
+    mechanism: rfc9421
+    enforcement: observe
+    trustedPublishers:
+      - name: acme-mcp-server
+        jwksUrl: https://keys.acme.example/.well-known/jwks.json
 ```
 
-Switch to `"enforcement": "enforce"` once the gateway logs confirm expected behavior.
+Switch to `enforcement: enforce` once the gateway logs confirm expected behavior.
 
 ---
 
@@ -415,3 +425,75 @@ Apply the **definition** asset in API Manager, not the `-flex` implementation as
 | `kid not found` rejection | The signature's `kid` does not match any key in the JWKS or the configured entry. | Verify the `kid` in `trustedPublishers[].kid` matches what the publisher puts in the signature. For JWKS, confirm the JWKS document contains a key with that `kid`. |
 | Policy refuses to load | No trusted publisher configured, or both `verifyRequest` and `verifyResponse` are `false`. | Ensure at least one publisher is in `trustedPublishers` (or `vaultPublisherKeyPem` is set), and at least one phase is enabled. |
 | Config change does not take effect immediately | The gateway polls for config updates. | Wait ~15–30 seconds after saving and retry. |
+
+---
+
+## FAQ & See Also
+
+### What is NOT covered by signature verification?
+
+**Body content is not bound unless `content-digest` is included in the covered components.** RFC 9421 signatures cover only the HTTP message components explicitly listed in `Signature-Input`. If the publisher does not include `content-digest` (see [RFC 9530](https://www.rfc-editor.org/rfc/rfc9530)) in the signed components, the response body can be modified in transit without invalidating the signature.
+
+**`exp` / expiry is mandatory.** The policy enforces temporal claims (`exp`, and optionally `nbf`). A signature without `exp` is rejected. Publishers must mint short-lived signatures and refresh them; there is no built-in replay window beyond the expiry timestamp.
+
+**Replay protection depends on the signature's expiry window.** If a valid signature is captured and replayed within the same expiry window, the policy cannot distinguish the replay from the original. To reduce the window, use short-lived signatures (e.g. 60–300 seconds) and pair with a nonce header included in the signed components.
+
+### JWS vs RFC 9421 — when to choose each?
+
+| Criterion | RFC 9421 (default) | JWS (fallback) |
+|---|---|---|
+| Standards conformance | IETF standard; auditable, interoperable | JOSE/JWT ecosystem; widely understood |
+| What is signed | HTTP message components (method, path, headers, body digest) | A free-form JSON payload in a header |
+| Body binding | Supported via `content-digest` ([RFC 9530](https://www.rfc-editor.org/rfc/rfc9530)) | Not natively — body is not part of the JWS |
+| Publisher complexity | Requires an HTTP Message Signatures library | Any JWT library |
+| Best for | New integrations, standards-compliant publishers | Legacy publishers, pre-minted attestation tokens |
+
+**Choose RFC 9421** when: the publisher controls its HTTP stack and can integrate an RFC 9421 signing library; you need body-binding; you require standards-conformant audit trails.
+
+**Choose JWS** when: the publisher cannot emit RFC 9421 signatures (e.g. a third-party server you do not control); you are using a pre-minted, durable signed credential (an onboarding assertion rather than a per-request signature); you need maximum library availability across languages.
+
+**Use `auto`** during a migration period when some publishers have already upgraded to RFC 9421 and others have not.
+
+### What components must be covered?
+
+For **request phase** (`verifyRequest: true`), the signature must cover at minimum:
+- `@method` — the HTTP method
+- `@path` — the request path
+
+For **response phase** (`verifyResponse: true`), the signature must cover at minimum:
+- `@status` — the HTTP response status code
+
+Additional recommended components for stronger guarantees:
+- `content-digest` — binds the body ([RFC 9530](https://www.rfc-editor.org/rfc/rfc9530))
+- `@authority` — the target host
+- `@target-uri` — the full request URI
+
+The policy does not enforce a minimum covered-components list beyond what the publisher emits — but weak coverage (e.g. not including `@method` or `@path`) reduces the tamper-resistance of the signature. Publishers should follow the minimum recommendations above and document what they cover.
+
+### How does key rotation work per mode?
+
+| Mode | Rotation trigger | Gateway downtime required? |
+|---|---|---|
+| **A — Pinned PEM** | Update `publicKeyPem` in the policy config and redeploy | Brief (gateway restart) |
+| **B — JWKS URL** | Publish new key to the JWKS endpoint | No — cache expires after `jwksCacheTtlSeconds` |
+| **C — Vault secret** | Rotate the secret in Anypoint Secrets Manager / external vault | No — resolved at next gateway init |
+
+For zero-downtime rotation with Mode B, publish the new key to the JWKS *before* revoking the old key, and wait at least one full `jwksCacheTtlSeconds` interval before removing the old key from the JWKS.
+
+### What is the recommended policy ordering?
+
+Place this policy **after** any authentication/authorization policies (e.g. JWT Validation, MCP Simplified ABAC) in the policy chain. Signature verification is about publisher identity (the upstream server), not caller authorization. A typical chain:
+
+```
+Caller -> JWT Validation -> MCP Simplified ABAC -> MCP Server Signature Verification -> MCP server
+```
+
+If the policy is bound as an **outbound** policy, it runs on the response path after the upstream server has responded, which is the standard `verifyResponse: true` use case.
+
+### See also
+
+- [IETF RFC 9421 — HTTP Message Signatures](https://www.rfc-editor.org/rfc/rfc9421)
+- [IETF RFC 9530 — Digest Fields](https://www.rfc-editor.org/rfc/rfc9530) (body binding via `content-digest`)
+- [Anypoint PDK Documentation](https://docs.mulesoft.com/pdk/latest/)
+- [Anypoint Secrets Manager](https://docs.mulesoft.com/anypoint-security/secrets-manager)
+- [MCP Simplified ABAC policy](https://anypoint.mulesoft.com/exchange/) (companion policy for tool-level access control)
