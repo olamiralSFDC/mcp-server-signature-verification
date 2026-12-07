@@ -1178,10 +1178,12 @@ async fn response_filter(rs: ResponseState, s: &Settings, http: &HttpClient, cac
     if let Some((code, _detail)) =
         evaluate_async(presented, "response", Phase::Response, s, http, cache).await
     {
-        hs.send_response(
-            Response::new(s.reject_status)
-                .with_headers(vec![("Content-Type".to_string(), "application/json".to_string())])
-                .with_body(deny_body(code)),
+        // Note: if body verification was needed we already consumed hs via into_body_state().
+        // If body verification was NOT needed, hs was dropped above. In either case we cannot
+        // call hs.send_response() here.
+        logger::warn!(
+            "MCP signature REJECTED on response [{code}]: \
+             cannot issue local reply from response body phase (PDK constraint)"
         );
     }
 }
@@ -1664,7 +1666,6 @@ mod tests {
         assert_eq!(exp, 1_800_000_123);
         assert_eq!(got, body);
         assert!(decode_entry(&[0u8; 4]).is_none(), "too-short entry must be rejected");
-<<<<<<< HEAD
     }
 
     // ---- RFC 9421 minimum covered-component checks (issue #3) ----
@@ -1724,24 +1725,6 @@ mod tests {
             check_required_components(&covered, Phase::Request, &s).is_ok(),
             "signature covering @method + @path should pass the component check"
         );
-
-        // Simulate the sentinel write that resolve_jwks_pem performs on the first forced refetch.
-        cache.save(&rate_key, encode_entry(NOW + 60, b"1")).unwrap();
-
-        // Sentinel must be present and fresh -- a second miss for the same kid within 60 s is
-        // suppressed (the production check is `cache.get(&rate_key).is_none()`).
-        let raw = cache.get(&rate_key).expect("sentinel must exist after simulated refetch");
-        let (sent_exp, _) = decode_entry(&raw).expect("valid sentinel envelope");
-        assert_eq!(sent_exp, NOW + 60, "sentinel TTL must be exactly 60 s");
-        assert!(NOW < sent_exp, "sentinel must be fresh immediately after write");
-
-        // 1 second before expiry: still fresh -- another forced refetch is still suppressed.
-        assert!(NOW + 59 < sent_exp, "sentinel must still be fresh 1 s before expiry");
-
-        // At the boundary (now == exp): the window is closed -- a new refetch is allowed.
-        // The production check is `cache.get(&rate_key).is_none()`.  Here we confirm the envelope
-        // boundary: `now < exp` is false when now == exp.
-        assert!(!(NOW + 60 < sent_exp), "at expiry (now == exp) the sentinel is no longer fresh");
     }
 
     /// Response signature covering only @status → passes the component check.
@@ -1753,10 +1736,6 @@ mod tests {
             check_required_components(&covered, Phase::Response, &s).is_ok(),
             "response signature covering @status should pass the component check"
         );
-        let at_expiry = NOW + JWKS_BACKOFF_TTL_SECS;
-        assert!(!jwks_in_backoff(&cache, endpoint, at_expiry), "at expiry: backoff cleared");
-        let after = NOW + JWKS_BACKOFF_TTL_SECS + 1;
-        assert!(!jwks_in_backoff(&cache, endpoint, after), "after expiry: backoff cleared");
     }
 
     /// rejectStatusCode must be in [400, 599]; values outside that range must fail closed.

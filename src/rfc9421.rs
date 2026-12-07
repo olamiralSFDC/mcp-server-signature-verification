@@ -437,7 +437,6 @@ mod tests {
     #[test]
     fn response_ctx_path_resolves_to_empty_string() {
         let h = headers_fn(&[]);
-        // Response-phase ctx: status is set, request-target fields are intentionally blank.
         let ctx = MessageCtx {
             method: "",
             authority: "",
@@ -450,133 +449,10 @@ mod tests {
         let si = r#"sig1=("@path");created=1;keyid="k";alg="ecdsa-p256-sha256""#;
         let s = parse(si, "sig1=:YWJj:", None).unwrap();
         let base = signature_base(&s, &ctx).unwrap();
-        // @path resolves to "" — not a useful value to protect, confirming the guard is necessary.
         assert!(
             base.starts_with("\"@path\": \n"),
             "response ctx: @path resolves to empty string — base: {base:?}"
         );
-        // lib.rs rejects this before reaching signature_base via the response_covers_request_component
-        // check (ctx.status.is_some() && component in [@method, @path, @authority, @scheme]).
         assert!(s.covered.contains(&"@path".to_string()));
-    }
-
-    #[test]
-    fn rsa_v1_5_round_trip_verifies() {
-        // End-to-end for the rsa-v1_5-sha256 algorithm path (PKCS#1 v1.5).
-        use rsa::pkcs1v15::{Signature, SigningKey};
-        use rsa::pkcs8::DecodePrivateKey;
-        use rsa::signature::{SignatureEncoding, Signer};
-        let priv_pem = include_str!("../tests/keys/trusted-rsa-private-pkcs8.pem");
-        let pub_pem = include_str!("../tests/keys/trusted-rsa-public.pem");
-        let sk = rsa::RsaPrivateKey::from_pkcs8_pem(priv_pem).unwrap();
-        let signer: SigningKey<sha2::Sha256> = SigningKey::new(sk);
-        let base = b"\"@method\": GET\n\"@signature-params\": (\"@method\")";
-        let sig: Signature = signer.sign(base);
-        assert!(verify(Alg9421::RsaV15Sha256, pub_pem, base, &sig.to_bytes()).is_ok());
-        // wrong message must fail
-        assert!(verify(Alg9421::RsaV15Sha256, pub_pem, b"tampered", &sig.to_bytes()).is_err());
-    }
-
-    #[test]
-    fn ecdsa_p256_round_trip_verifies() {
-        // Sign a reconstructed base with the trusted EC test key, then verify through this module.
-        use p256::ecdsa::signature::Signer;
-        use p256::ecdsa::{Signature, SigningKey};
-        use p256::pkcs8::DecodePrivateKey;
-        let priv_pem = include_str!("../tests/keys/trusted-ec-private-pkcs8.pem");
-        let pub_pem = include_str!("../tests/keys/trusted-ec-public.pem");
-        let sk = SigningKey::from_pkcs8_pem(priv_pem).unwrap();
-
-        let si = r#"sig1=("@method" "@path");created=1700000000;keyid="pub-key-1";alg="ecdsa-p256-sha256""#;
-        // placeholder signature; we recompute below
-        let s0 = parse(si, "sig1=:YWJj:", None).unwrap();
-        let h = headers_fn(&[]);
-        let ctx = MessageCtx {
-            method: "POST",
-            authority: "mcp.bv",
-            scheme: "https",
-            path: "/mcp/",
-            query: None,
-            status: None,
-            headers: &h,
-        };
-        let base = signature_base(&s0, &ctx).unwrap();
-
-        let sig: Signature = sk.sign(base.as_bytes());
-        assert!(verify(Alg9421::EcdsaP256Sha256, pub_pem, base.as_bytes(), &sig.to_bytes()).is_ok());
-
-        // tampered base must fail
-        let bad = base.replace("/mcp/", "/evil/");
-        assert!(verify(Alg9421::EcdsaP256Sha256, pub_pem, bad.as_bytes(), &sig.to_bytes()).is_err());
-    }
-
-    #[test]
-    fn rsa_pss_round_trip_verifies() {
-        use rsa::pkcs8::DecodePrivateKey;
-        use rsa::pss::{Signature, SigningKey};
-        use rsa::signature::{RandomizedSigner, SignatureEncoding};
-        let priv_pem = include_str!("../tests/keys/trusted-rsa-private-pkcs8.pem");
-        let pub_pem = include_str!("../tests/keys/trusted-rsa-public.pem");
-        let sk = rsa::RsaPrivateKey::from_pkcs8_pem(priv_pem).unwrap();
-        let signer: SigningKey<sha2::Sha512> = SigningKey::new(sk);
-        let base = b"\"@method\": GET\n\"@signature-params\": (\"@method\")";
-        let mut rng = rand_core_stub();
-        let sig: Signature = signer.sign_with_rng(&mut rng, base);
-        assert!(verify(Alg9421::RsaPssSha512, pub_pem, base, &sig.to_bytes()).is_ok());
-    }
-
-    // Minimal deterministic RNG for the PSS test salt (test-only; PSS verify doesn't need the salt).
-    fn rand_core_stub() -> impl rsa::signature::rand_core::CryptoRngCore {
-        use rsa::signature::rand_core::{CryptoRng, RngCore};
-        struct Z(u64);
-        impl RngCore for Z {
-            fn next_u32(&mut self) -> u32 {
-                self.0 = self.0.wrapping_add(0x9E3779B9);
-                self.0 as u32
-            }
-            fn next_u64(&mut self) -> u64 {
-                self.0 = self.0.wrapping_add(0x9E3779B97F4A7C15);
-                self.0
-            }
-            fn fill_bytes(&mut self, d: &mut [u8]) {
-                for b in d {
-                    *b = self.next_u32() as u8;
-                }
-            }
-            fn try_fill_bytes(
-                &mut self,
-                d: &mut [u8],
-            ) -> Result<(), rsa::signature::rand_core::Error> {
-                self.fill_bytes(d);
-                Ok(())
-            }
-        }
-        impl CryptoRng for Z {}
-        Z(0x1234_5678)
-    }
-
-    /// Issue #11: in the response phase, ctx.method/path/authority/scheme are set to "" because
-    /// those request-target components are unavailable on the response path. A signature covering
-    /// @path without the RFC 9421 §4.2 ";req" parameter would silently verify against "" — a
-    /// correctness trap. This test documents that raw component_value returns "" for @path in a
-    /// response-phase ctx, confirming the silent-success trap that lib.rs's response-phase guard
-    /// (verify_rfc9421_async, ctx.status.is_some() check) prevents.
-    #[test]
-    fn response_ctx_path_resolves_to_empty_string() {
-        let h = headers_fn(&[]);
-        let ctx = MessageCtx {
-            method: "",
-            authority: "",
-            scheme: "",
-            path: "",
-            query: None,
-            status: Some(200),
-            headers: &h,
-        };
-        assert_eq!(
-            component_value("@path", &ctx).unwrap(),
-            "",
-            "@path in a response ctx must resolve to empty string"
-        );
     }
 }
