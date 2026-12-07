@@ -58,21 +58,25 @@ impl Jwks {
         serde_json::from_slice(bytes).map_err(|e| format!("JWKS JSON parse failed: {e}"))
     }
 
-    /// Select the key to verify a token with. Prefer an exact `kid` match; if the token
-    /// carries no kid (or no key matches it) and the set has exactly one signing key, use it.
-    /// Returns the matched JWK. Keys explicitly marked `use == "enc"` are never selected.
+    /// Select the key to verify a token with.
+    ///
+    /// - If the token presents a `kid`, only an exact match in the set is accepted; if no key
+    ///   carries that `kid` the result is `None` (strict kid binding — no fallback).
+    /// - If the token presents no `kid` and the set contains exactly one signing key, that key
+    ///   is returned (lenient single-key fallback).
+    ///
+    /// Keys explicitly marked `use == "enc"` are never selected.
     pub fn select<'a>(&'a self, token_kid: Option<&str>) -> Option<&'a Jwk> {
         let usable = |k: &&Jwk| k.use_.as_deref() != Some("enc");
         if let Some(kid) = token_kid {
-            if let Some(k) = self
+            // Strict: kid was provided — only an exact match is acceptable.
+            return self
                 .keys
                 .iter()
                 .filter(usable)
-                .find(|k| k.kid.as_deref() == Some(kid))
-            {
-                return Some(k);
-            }
+                .find(|k| k.kid.as_deref() == Some(kid));
         }
+        // Lenient: no kid in token — use the single key when unambiguous.
         let mut it = self.keys.iter().filter(usable);
         match (it.next(), it.next()) {
             (Some(only), None) => Some(only), // exactly one usable key → unambiguous
@@ -379,5 +383,57 @@ mod tests {
         };
         // no kid → should pick the single non-enc key
         assert_eq!(jwks.select(None).unwrap().kid.as_deref(), Some("sig"));
+    }
+
+    fn stub_jwk(kid: &str) -> Jwk {
+        Jwk {
+            kty: "EC".into(),
+            kid: Some(kid.into()),
+            alg: None,
+            crv: None,
+            n: None,
+            e: None,
+            x: None,
+            y: None,
+            use_: None,
+        }
+    }
+
+    /// Issue #8: kid presented but not found in set → must return None (no single-key fallback).
+    #[test]
+    fn select_kid_mismatch_in_single_key_set_returns_none() {
+        let jwks = Jwks {
+            keys: vec![stub_jwk("a")],
+        };
+        assert!(
+            jwks.select(Some("b")).is_none(),
+            "kid='b' not in set that only has kid='a' → must be None"
+        );
+    }
+
+    /// Issue #8: no kid in token + single key in set → single-key fallback still works.
+    #[test]
+    fn select_no_kid_single_key_set_returns_key() {
+        let jwks = Jwks {
+            keys: vec![stub_jwk("a")],
+        };
+        assert_eq!(
+            jwks.select(None).unwrap().kid.as_deref(),
+            Some("a"),
+            "no kid + single key → must return that key"
+        );
+    }
+
+    /// Issue #8: kid presented, matches one of multiple keys → correct key returned.
+    #[test]
+    fn select_kid_match_in_multi_key_set_returns_correct_key() {
+        let jwks = Jwks {
+            keys: vec![stub_jwk("a"), stub_jwk("b")],
+        };
+        assert_eq!(
+            jwks.select(Some("a")).unwrap().kid.as_deref(),
+            Some("a"),
+            "kid='a' must resolve to the 'a' key"
+        );
     }
 }
