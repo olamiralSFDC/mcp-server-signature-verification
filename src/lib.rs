@@ -144,7 +144,11 @@ impl Settings {
         }
         // Mode C: merge in the vault-bound publisher from the top-level sensitive field, if set.
         // (Top-level so API Manager can bind it to Anypoint Secrets Manager / an external vault.)
-        if let Some(pem) = config.vault_publisher_key_pem.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(pem) = config
+            .vault_publisher_key_pem
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
             let name = config.vault_publisher_name.clone().ok_or_else(|| {
                 anyhow!("vaultPublisherKeyPem is set but vaultPublisherName is missing")
             })?;
@@ -233,7 +237,10 @@ fn parse_header(token: &str, s: &Settings) -> std::result::Result<Parsed, Verdic
         .unwrap_or_default()
         .to_string();
     if alg.is_empty() {
-        return Err(Verdict::Rejected("missing_alg", "JWS header has no 'alg'".to_string()));
+        return Err(Verdict::Rejected(
+            "missing_alg",
+            "JWS header has no 'alg'".to_string(),
+        ));
     }
     if !s.allowed_algorithms.iter().any(|a| a == &alg) {
         return Err(Verdict::Rejected(
@@ -247,8 +254,16 @@ fn parse_header(token: &str, s: &Settings) -> std::result::Result<Parsed, Verdic
             format!("alg '{alg}' not supported by the signature validator"),
         )
     })?;
-    let kid = headers.get("kid").and_then(|v| v.as_str()).map(String::from);
-    Ok(Parsed { alg, sig_alg, key_len, kid })
+    let kid = headers
+        .get("kid")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    Ok(Parsed {
+        alg,
+        sig_alg,
+        key_len,
+        kid,
+    })
 }
 
 /// Candidate trusted publishers for a presented signature, by kid + alg. Mechanism-agnostic:
@@ -329,7 +344,10 @@ fn verify_with_pem(
                 ),
                 None => KeyOutcome::Reject(
                     "missing_publisher_claim",
-                    format!("no '{}' claim in signed payload", s.required_publisher_claim),
+                    format!(
+                        "no '{}' claim in signed payload",
+                        s.required_publisher_claim
+                    ),
                 ),
             }
         }
@@ -430,9 +448,13 @@ async fn resolve_jwks_pem(
     let cache_key = service.uri().to_string();
     let raw = cache.get(&cache_key);
     let decoded = raw.as_deref().and_then(decode_entry);
-    let fresh = decoded
-        .as_ref()
-        .and_then(|(exp, body)| if now < *exp { Some(body.to_vec()) } else { None });
+    let fresh = decoded.as_ref().and_then(|(exp, body)| {
+        if now < *exp {
+            Some(body.to_vec())
+        } else {
+            None
+        }
+    });
 
     let body: Vec<u8> = if let Some(body) = fresh {
         body
@@ -455,9 +477,12 @@ async fn resolve_jwks_pem(
     };
 
     let jwks = Jwks::parse(&body).map_err(|e| ("jwks_parse_failed", e))?;
-    let key = jwks
-        .select(kid)
-        .ok_or_else(|| ("jwks_no_matching_key", format!("no usable JWK for kid={kid:?}")))?;
+    let key = jwks.select(kid).ok_or_else(|| {
+        (
+            "jwks_no_matching_key",
+            format!("no usable JWK for kid={kid:?}"),
+        )
+    })?;
     jwk::jwk_to_pem(key).map_err(|e| ("jwk_convert_failed", e))
 }
 
@@ -483,7 +508,8 @@ async fn verify_jws_async(
     }
     // Track the most specific failure seen, so the final verdict reports the real reason
     // (e.g. a JWKS fetch/convert failure) instead of a generic "invalid_signature".
-    let mut last: (&'static str, String) = ("invalid_signature", "no candidate verified".to_string());
+    let mut last: (&'static str, String) =
+        ("invalid_signature", "no candidate verified".to_string());
     for c in cands {
         let pem = match resolve_pem(c, p.kid.as_deref(), s, http, cache, now).await {
             Ok(pem) => pem,
@@ -497,7 +523,10 @@ async fn verify_jws_async(
             KeyOutcome::Trusted(n) => return Verdict::Trusted(n),
             KeyOutcome::Reject(code, d) => return Verdict::Rejected(code, d),
             KeyOutcome::TryNext(e) => {
-                last = ("invalid_signature", format!("signature did not verify ({e:?})"))
+                last = (
+                    "invalid_signature",
+                    format!("signature did not verify ({e:?})"),
+                )
             }
         }
     }
@@ -525,14 +554,21 @@ async fn verify_rfc9421_async(
     // Algorithm: taken from the alg param, enforced against the policy allowlist (anti-downgrade).
     let alg_str = match &sig.alg {
         Some(a) => a.clone(),
-        None => return Verdict::Rejected("missing_alg", "Signature-Input has no 'alg'".to_string()),
+        None => {
+            return Verdict::Rejected("missing_alg", "Signature-Input has no 'alg'".to_string())
+        }
     };
     if !s.allowed_algorithms.iter().any(|a| a == &alg_str) {
-        return Verdict::Rejected("alg_not_allowed", format!("alg '{alg_str}' not in allowlist"));
+        return Verdict::Rejected(
+            "alg_not_allowed",
+            format!("alg '{alg_str}' not in allowlist"),
+        );
     }
     let alg = match rfc9421::alg_from_str(&alg_str) {
         Some(a) => a,
-        None => return Verdict::Rejected("alg_unsupported", format!("alg '{alg_str}' unsupported")),
+        None => {
+            return Verdict::Rejected("alg_unsupported", format!("alg '{alg_str}' unsupported"))
+        }
     };
     // Temporal: created not in the future (allow small skew handled by exp side), expires not past.
     if let Some(exp) = sig.expires {
@@ -555,7 +591,10 @@ async fn verify_rfc9421_async(
     if cands.is_empty() {
         return Verdict::Rejected(
             "no_trusted_publisher",
-            format!("no trusted publisher matches kid={:?} alg={alg_str}", sig.keyid),
+            format!(
+                "no trusted publisher matches kid={:?} alg={alg_str}",
+                sig.keyid
+            ),
         );
     }
     let mut last: (&'static str, String) =
@@ -644,9 +683,7 @@ async fn evaluate_async(
             }
         }
         Mechanism::Jws => match &p.jws {
-            Some(tok) if !tok.is_empty() => {
-                verify_jws_async(tok, s, now_unix(), http, cache).await
-            }
+            Some(tok) if !tok.is_empty() => verify_jws_async(tok, s, now_unix(), http, cache).await,
             _ => Verdict::Rejected(
                 "signature_absent",
                 format!("no '{}' header on {phase}", s.signature_header),
@@ -669,7 +706,10 @@ async fn evaluate_async(
             } else {
                 Verdict::Rejected(
                     "signature_absent",
-                    format!("no RFC 9421 fields and no '{}' header on {phase}", s.signature_header),
+                    format!(
+                        "no RFC 9421 fields and no '{}' header on {phase}",
+                        s.signature_header
+                    ),
                 )
             }
         }
@@ -714,7 +754,12 @@ async fn request_filter(
         status: None,
         headers: &hdr,
     };
-    let presented = Presented { jws, sig_input, signature, ctx };
+    let presented = Presented {
+        jws,
+        sig_input,
+        signature,
+        ctx,
+    };
     match evaluate_async(presented, "request", s, http, cache).await {
         // Detail is logged (logger::warn in decide), never returned to the caller — avoid
         // leaking internal verification detail across the trust boundary.
@@ -730,12 +775,7 @@ async fn request_filter(
     }
 }
 
-async fn response_filter(
-    rs: ResponseState,
-    s: &Settings,
-    http: &HttpClient,
-    cache: &dyn Cache,
-) {
+async fn response_filter(rs: ResponseState, s: &Settings, http: &HttpClient, cache: &dyn Cache) {
     if !s.verify_response {
         return;
     }
@@ -755,7 +795,12 @@ async fn response_filter(
         status: Some(status),
         headers: &hdr,
     };
-    let presented = Presented { jws, sig_input, signature, ctx };
+    let presented = Presented {
+        jws,
+        sig_input,
+        signature,
+        ctx,
+    };
     if let Some((code, _detail)) = evaluate_async(presented, "response", s, http, cache).await {
         hs.send_response(
             Response::new(s.reject_status)
@@ -899,13 +944,28 @@ mod tests {
 
     #[test]
     fn accepts_valid_trusted_signature() {
-        let tok = sign(TRUSTED_PRIV, Some("acme-publisher"), Some("pub-key-1"), Some(NOW + 3600), None);
-        assert_eq!(verify_token(&tok, &settings(), NOW), Verdict::Trusted("acme-publisher".into()));
+        let tok = sign(
+            TRUSTED_PRIV,
+            Some("acme-publisher"),
+            Some("pub-key-1"),
+            Some(NOW + 3600),
+            None,
+        );
+        assert_eq!(
+            verify_token(&tok, &settings(), NOW),
+            Verdict::Trusted("acme-publisher".into())
+        );
     }
 
     #[test]
     fn rejects_untrusted_publisher_key() {
-        let tok = sign(UNTRUSTED_PRIV, Some("acme-publisher"), Some("pub-key-1"), Some(NOW + 3600), None);
+        let tok = sign(
+            UNTRUSTED_PRIV,
+            Some("acme-publisher"),
+            Some("pub-key-1"),
+            Some(NOW + 3600),
+            None,
+        );
         match verify_token(&tok, &settings(), NOW) {
             Verdict::Rejected(code, _) => assert_eq!(code, "invalid_signature"),
             v => panic!("expected invalid_signature, got {:?}", v),
@@ -922,7 +982,9 @@ mod tests {
                 name: "evilcorp".into(),
                 kid: Some("evil-1".into()),
                 alg: Some("ES256".into()),
-                source: KeySource::Pinned(include_str!("../tests/keys/untrusted-ec-public.pem").into()),
+                source: KeySource::Pinned(
+                    include_str!("../tests/keys/untrusted-ec-public.pem").into(),
+                ),
             },
             TrustedPublisher {
                 name: "acme-publisher".into(),
@@ -931,15 +993,30 @@ mod tests {
                 source: KeySource::Pinned(TRUSTED_PUB.into()),
             },
         ];
-        let tok = sign(TRUSTED_PRIV, Some("acme-publisher"), Some("pub-key-1"), Some(NOW + 3600), None);
-        assert_eq!(verify_token(&tok, &s, NOW), Verdict::Trusted("acme-publisher".into()));
+        let tok = sign(
+            TRUSTED_PRIV,
+            Some("acme-publisher"),
+            Some("pub-key-1"),
+            Some(NOW + 3600),
+            None,
+        );
+        assert_eq!(
+            verify_token(&tok, &s, NOW),
+            Verdict::Trusted("acme-publisher".into())
+        );
     }
 
     /// Hardening: a token whose kid matches NO configured publisher is rejected (not silently
     /// falling back to trying every key, which would weaken the kid binding).
     #[test]
     fn unknown_kid_is_rejected() {
-        let tok = sign(TRUSTED_PRIV, Some("acme-publisher"), Some("nonexistent-kid"), Some(NOW + 3600), None);
+        let tok = sign(
+            TRUSTED_PRIV,
+            Some("acme-publisher"),
+            Some("nonexistent-kid"),
+            Some(NOW + 3600),
+            None,
+        );
         match verify_token(&tok, &settings(), NOW) {
             Verdict::Rejected(code, _) => assert_eq!(code, "no_trusted_publisher"),
             v => panic!("expected no_trusted_publisher, got {:?}", v),
@@ -948,7 +1025,13 @@ mod tests {
 
     #[test]
     fn rejects_expired_token() {
-        let tok = sign(TRUSTED_PRIV, Some("acme-publisher"), Some("pub-key-1"), Some(NOW - 10), None);
+        let tok = sign(
+            TRUSTED_PRIV,
+            Some("acme-publisher"),
+            Some("pub-key-1"),
+            Some(NOW - 10),
+            None,
+        );
         match verify_token(&tok, &settings(), NOW) {
             Verdict::Rejected(code, _) => assert_eq!(code, "expired"),
             v => panic!("expected expired, got {:?}", v),
@@ -957,7 +1040,13 @@ mod tests {
 
     #[test]
     fn rejects_not_yet_valid_token() {
-        let tok = sign(TRUSTED_PRIV, Some("acme-publisher"), Some("pub-key-1"), Some(NOW + 3600), Some(NOW + 100));
+        let tok = sign(
+            TRUSTED_PRIV,
+            Some("acme-publisher"),
+            Some("pub-key-1"),
+            Some(NOW + 3600),
+            Some(NOW + 100),
+        );
         match verify_token(&tok, &settings(), NOW) {
             Verdict::Rejected(code, _) => assert_eq!(code, "not_yet_valid"),
             v => panic!("expected not_yet_valid, got {:?}", v),
@@ -966,7 +1055,13 @@ mod tests {
 
     #[test]
     fn rejects_publisher_claim_mismatch() {
-        let tok = sign(TRUSTED_PRIV, Some("evilcorp"), Some("pub-key-1"), Some(NOW + 3600), None);
+        let tok = sign(
+            TRUSTED_PRIV,
+            Some("evilcorp"),
+            Some("pub-key-1"),
+            Some(NOW + 3600),
+            None,
+        );
         match verify_token(&tok, &settings(), NOW) {
             Verdict::Rejected(code, _) => assert_eq!(code, "publisher_mismatch"),
             v => panic!("expected publisher_mismatch, got {:?}", v),
@@ -975,7 +1070,13 @@ mod tests {
 
     #[test]
     fn rejects_missing_publisher_claim() {
-        let tok = sign(TRUSTED_PRIV, None, Some("pub-key-1"), Some(NOW + 3600), None);
+        let tok = sign(
+            TRUSTED_PRIV,
+            None,
+            Some("pub-key-1"),
+            Some(NOW + 3600),
+            None,
+        );
         match verify_token(&tok, &settings(), NOW) {
             Verdict::Rejected(code, _) => assert_eq!(code, "missing_publisher_claim"),
             v => panic!("expected missing_publisher_claim, got {:?}", v),
@@ -986,7 +1087,13 @@ mod tests {
     fn rejects_alg_not_allowed() {
         let mut s = settings();
         s.allowed_algorithms = vec!["RS256".into()]; // ES256 no longer allowed
-        let tok = sign(TRUSTED_PRIV, Some("acme-publisher"), Some("pub-key-1"), Some(NOW + 3600), None);
+        let tok = sign(
+            TRUSTED_PRIV,
+            Some("acme-publisher"),
+            Some("pub-key-1"),
+            Some(NOW + 3600),
+            None,
+        );
         match verify_token(&tok, &s, NOW) {
             Verdict::Rejected(code, _) => assert_eq!(code, "alg_not_allowed"),
             v => panic!("expected alg_not_allowed, got {:?}", v),
@@ -1015,22 +1122,30 @@ mod tests {
     #[test]
     fn config_rejects_both_key_sources() {
         let mut c = cfg_one_pinned(None, None);
-        c.trusted_publishers.as_mut().unwrap()[0].jwks_url = Some(svc("https://idp.example.com/jwks"));
-        assert!(Settings::from(&c).is_err(), "pem + jwksUrl together must fail closed");
+        c.trusted_publishers.as_mut().unwrap()[0].jwks_url =
+            Some(svc("https://idp.example.com/jwks"));
+        assert!(
+            Settings::from(&c).is_err(),
+            "pem + jwksUrl together must fail closed"
+        );
     }
 
     #[test]
     fn config_rejects_no_key_source() {
         let mut c = cfg_one_pinned(None, None);
         c.trusted_publishers.as_mut().unwrap()[0].public_key_pem = None;
-        assert!(Settings::from(&c).is_err(), "neither pem nor jwksUrl must fail closed");
+        assert!(
+            Settings::from(&c).is_err(),
+            "neither pem nor jwksUrl must fail closed"
+        );
     }
 
     #[test]
     fn config_accepts_jwks_source() {
         let mut c = cfg_one_pinned(None, None);
         c.trusted_publishers.as_mut().unwrap()[0].public_key_pem = None;
-        c.trusted_publishers.as_mut().unwrap()[0].jwks_url = Some(svc("https://idp.example.com/jwks"));
+        c.trusted_publishers.as_mut().unwrap()[0].jwks_url =
+            Some(svc("https://idp.example.com/jwks"));
         let s = Settings::from(&c).expect("jwks-only publisher is valid");
         assert!(
             matches!(s.trusted[0].source, KeySource::Jwks(_)),
@@ -1043,16 +1158,25 @@ mod tests {
     #[test]
     fn config_accepts_mixed_pinned_and_jwks() {
         let mut c = cfg_one_pinned(None, None); // first publisher = pinned PEM
-        c.trusted_publishers.as_mut().unwrap().push(TrustedPublishers0Config {
-            name: "okta".into(),
-            jwks_url: Some(svc("https://okta.example.com/jwks")),
-            kid: Some("okta-1".into()),
-            alg: None,
-            public_key_pem: None,
-        });
+        c.trusted_publishers
+            .as_mut()
+            .unwrap()
+            .push(TrustedPublishers0Config {
+                name: "okta".into(),
+                jwks_url: Some(svc("https://okta.example.com/jwks")),
+                kid: Some("okta-1".into()),
+                alg: None,
+                public_key_pem: None,
+            });
         let s = Settings::from(&c).expect("mixed pinned + jwks is valid");
-        assert!(matches!(s.trusted[0].source, KeySource::Pinned(_)), "first must be pinned");
-        assert!(matches!(s.trusted[1].source, KeySource::Jwks(_)), "second must be jwks");
+        assert!(
+            matches!(s.trusted[0].source, KeySource::Pinned(_)),
+            "first must be pinned"
+        );
+        assert!(
+            matches!(s.trusted[1].source, KeySource::Jwks(_)),
+            "second must be jwks"
+        );
     }
 
     /// Mode C: a top-level vault-bound key (vaultPublisherKeyPem) is merged in as a trusted
@@ -1071,8 +1195,17 @@ mod tests {
         assert_eq!(s.trusted[0].name, "acme-publisher");
         assert!(matches!(s.trusted[0].source, KeySource::Pinned(_)));
         // A real signed token verifies against the vault-sourced key.
-        let tok = sign(TRUSTED_PRIV, Some("acme-publisher"), Some("pub-key-1"), Some(NOW + 3600), None);
-        assert_eq!(verify_token(&tok, &s, NOW), Verdict::Trusted("acme-publisher".into()));
+        let tok = sign(
+            TRUSTED_PRIV,
+            Some("acme-publisher"),
+            Some("pub-key-1"),
+            Some(NOW + 3600),
+            None,
+        );
+        assert_eq!(
+            verify_token(&tok, &s, NOW),
+            Verdict::Trusted("acme-publisher".into())
+        );
     }
 
     #[test]
@@ -1080,14 +1213,20 @@ mod tests {
         let mut c = cfg_one_pinned(None, None);
         c.trusted_publishers = None;
         c.vault_publisher_key_pem = Some(TRUSTED_PUB.to_string()); // name missing
-        assert!(Settings::from(&c).is_err(), "vault key without name must fail closed");
+        assert!(
+            Settings::from(&c).is_err(),
+            "vault key without name must fail closed"
+        );
     }
 
     #[test]
     fn config_no_publisher_at_all_fails() {
         let mut c = cfg_one_pinned(None, None);
         c.trusted_publishers = None; // and no vault key
-        assert!(Settings::from(&c).is_err(), "no array + no vault key must fail closed");
+        assert!(
+            Settings::from(&c).is_err(),
+            "no array + no vault key must fail closed"
+        );
     }
 
     /// The 'auto' and 'rfc9421'/'jws'/observe mechanism strings must all resolve (config guard).
@@ -1105,13 +1244,20 @@ mod tests {
         // invalid mechanism must fail closed
         let mut bad = cfg_one_pinned(None, None);
         bad.mechanism = Some("sms".into());
-        assert!(Settings::from(&bad).is_err(), "unknown mechanism must fail closed");
+        assert!(
+            Settings::from(&bad).is_err(),
+            "unknown mechanism must fail closed"
+        );
     }
 
     #[test]
     fn observe_mode_does_not_reject() {
         assert_eq!(
-            decide(Verdict::Rejected("signature_absent", "x".into()), "request", false),
+            decide(
+                Verdict::Rejected("signature_absent", "x".into()),
+                "request",
+                false
+            ),
             None
         );
     }
@@ -1160,7 +1306,13 @@ mod tests {
         } ] }))
         .unwrap();
 
-        let token = sign(TRUSTED_PRIV, Some("acme-publisher"), Some("pub-key-1"), Some(NOW + 3600), None);
+        let token = sign(
+            TRUSTED_PRIV,
+            Some("acme-publisher"),
+            Some("pub-key-1"),
+            Some(NOW + 3600),
+            None,
+        );
         let s = settings();
         let p = parse_header(&token, &s).ok().unwrap();
         let pem = {
@@ -1187,7 +1339,10 @@ mod tests {
         println!("\n--- Mode B hot-path micro-bench (native, N={N}) ---");
         println!("(a) JSON-parse + JWK->PEM convert : {convert_us:8.2} us/op  <- saved by caching derived PEM");
         println!("(b) signature verify (unavoidable): {verify_us:8.2} us/op");
-        println!("    convert as % of (a+b)         : {:8.1} %", 100.0 * convert_us / (convert_us + verify_us));
+        println!(
+            "    convert as % of (a+b)         : {:8.1} %",
+            100.0 * convert_us / (convert_us + verify_us)
+        );
         println!("---------------------------------------------------\n");
     }
 
@@ -1198,7 +1353,13 @@ mod tests {
         // so sign in-test to keep this deterministic). Proves fixture JWKS -> working key.
         use crate::jwk::Jwks;
         let jwks_body = include_bytes!("../tests/fixtures/jwks.json");
-        let token = sign(TRUSTED_PRIV, Some("acme-publisher"), Some("pub-key-1"), Some(NOW + 3600), None);
+        let token = sign(
+            TRUSTED_PRIV,
+            Some("acme-publisher"),
+            Some("pub-key-1"),
+            Some(NOW + 3600),
+            None,
+        );
         let j = Jwks::parse(jwks_body).expect("parse fixture jwks");
         let key = j.select(Some("pub-key-1")).expect("select pub-key-1");
         let pem = jwk::jwk_to_pem(key).expect("convert");
@@ -1218,6 +1379,9 @@ mod tests {
         let (exp, got) = decode_entry(&enc).unwrap();
         assert_eq!(exp, 1_800_000_123);
         assert_eq!(got, body);
-        assert!(decode_entry(&[0u8; 4]).is_none(), "too-short entry must be rejected");
+        assert!(
+            decode_entry(&[0u8; 4]).is_none(),
+            "too-short entry must be rejected"
+        );
     }
 }
