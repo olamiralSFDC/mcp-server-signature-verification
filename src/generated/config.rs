@@ -3,11 +3,7 @@ use serde::Deserialize;
 pub struct TrustedPublishers0Config {
     #[serde(alias = "alg")]
     pub alg: Option<String>,
-    #[serde(
-        alias = "jwksUrl",
-        default,
-        deserialize_with = "pdk::serde::deserialize_service_opt"
-    )]
+    #[serde(alias = "jwksUrl", default, deserialize_with = "pdk::serde::deserialize_service_opt")]
     pub jwks_url: Option<pdk::hl::Service>,
     #[serde(alias = "kid")]
     pub kid: Option<String>,

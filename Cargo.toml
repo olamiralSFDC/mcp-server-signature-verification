@@ -35,6 +35,7 @@ pdk-test = { version = "1.11.0" }
 pdk-unit = { version = "1.11.0" }
 httpmock = "0.6"
 reqwest = "0.11"
+tokio = { version = "1", features = ["rt", "macros"] }
 
 [lib]
 crate-type = ["cdylib"]

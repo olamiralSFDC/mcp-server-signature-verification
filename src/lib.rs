@@ -154,10 +154,8 @@ impl Settings {
         }
         // Mode C: merge in the vault-bound publisher from the top-level sensitive field, if set.
         // (Top-level so API Manager can bind it to Anypoint Secrets Manager / an external vault.)
-        if let Some(pem) = config
-            .vault_publisher_key_pem
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
+        if let Some(pem) =
+            config.vault_publisher_key_pem.as_deref().filter(|s| !s.trim().is_empty())
         {
             let name = config.vault_publisher_name.clone().ok_or_else(|| {
                 anyhow!("vaultPublisherKeyPem is set but vaultPublisherName is missing")
@@ -249,22 +247,12 @@ struct Parsed {
 fn parse_header(token: &str, s: &Settings) -> std::result::Result<Parsed, Verdict> {
     let headers = JWTClaimsParser::parse_headers(token.to_string())
         .map_err(|e| Verdict::Rejected("malformed_jws", format!("header parse failed: {e:?}")))?;
-    let alg = headers
-        .get("alg")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
+    let alg = headers.get("alg").and_then(|v| v.as_str()).unwrap_or_default().to_string();
     if alg.is_empty() {
-        return Err(Verdict::Rejected(
-            "missing_alg",
-            "JWS header has no 'alg'".to_string(),
-        ));
+        return Err(Verdict::Rejected("missing_alg", "JWS header has no 'alg'".to_string()));
     }
     if !s.allowed_algorithms.iter().any(|a| a == &alg) {
-        return Err(Verdict::Rejected(
-            "alg_not_allowed",
-            format!("alg '{alg}' not in allowlist"),
-        ));
+        return Err(Verdict::Rejected("alg_not_allowed", format!("alg '{alg}' not in allowlist")));
     }
     let (sig_alg, key_len) = alg_to_signing(&alg).ok_or_else(|| {
         Verdict::Rejected(
@@ -272,16 +260,8 @@ fn parse_header(token: &str, s: &Settings) -> std::result::Result<Parsed, Verdic
             format!("alg '{alg}' not supported by the signature validator"),
         )
     })?;
-    let kid = headers
-        .get("kid")
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    Ok(Parsed {
-        alg,
-        sig_alg,
-        key_len,
-        kid,
-    })
+    let kid = headers.get("kid").and_then(|v| v.as_str()).map(String::from);
+    Ok(Parsed { alg, sig_alg, key_len, kid })
 }
 
 /// Candidate trusted publishers for a presented signature, by kid + alg. Mechanism-agnostic:
@@ -362,10 +342,7 @@ fn verify_with_pem(
                 ),
                 None => KeyOutcome::Reject(
                     "missing_publisher_claim",
-                    format!(
-                        "no '{}' claim in signed payload",
-                        s.required_publisher_claim
-                    ),
+                    format!("no '{}' claim in signed payload", s.required_publisher_claim),
                 ),
             }
         }
@@ -454,6 +431,79 @@ async fn fetch_jwks(
 /// Resolve a publisher's verifying key (as PEM) from its JWKS endpoint: cache-first with a
 /// freshness window; refetch on miss/stale; on refetch failure optionally serve stale keys.
 /// Then select the JWK by kid and convert it to SPKI PEM.
+/// Inner implementation of JWKS body resolution, parameterised on the fetch side-effect so the
+/// cache-correctness invariants (parse BEFORE cache write; stale fallback on parse failure) can
+/// be tested without the PDK Wasm host.
+///
+/// `fetch_fn` is an async closure `() -> Result<Vec<u8>, String>` that performs the actual HTTP
+/// call; at runtime it delegates to `fetch_jwks`; in unit tests it is replaced by a closure that
+/// calls a local `httpmock` server.
+async fn resolve_jwks_body<F, Fut>(
+    cache_key: &str,
+    s: &Settings,
+    cache: &dyn Cache,
+    now: i64,
+    fetch_fn: F,
+) -> std::result::Result<Vec<u8>, (&'static str, String)>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<Vec<u8>, String>>,
+{
+    let raw = cache.get(cache_key);
+    let decoded = raw.as_deref().and_then(decode_entry);
+    let fresh = decoded.as_ref().and_then(
+        |(exp, body)| {
+            if now < *exp {
+                Some(body.to_vec())
+            } else {
+                None
+            }
+        },
+    );
+
+    if let Some(body) = fresh {
+        return Ok(body);
+    }
+
+    // Cache miss or stale entry — fetch from the endpoint.
+    match fetch_fn().await {
+        Ok(bytes) => {
+            // Parse BEFORE caching: a malformed 200 response must NOT pollute the cache.
+            // If parsing fails we fall through to the stale-serve path (or fail-closed),
+            // exactly as we would for a network error.
+            match Jwks::parse(&bytes) {
+                Ok(_) => {
+                    let _ = cache.save(cache_key, encode_entry(now + s.jwks_ttl_secs, &bytes));
+                    Ok(bytes)
+                }
+                Err(parse_err) => match decoded {
+                    Some((_, stale)) if s.jwks_serve_stale => {
+                        logger::warn!(
+                            "JWKS response from '{cache_key}' is not valid JWKS \
+                             (parse error: {parse_err}); serving STALE cached keys"
+                        );
+                        Ok(stale.to_vec())
+                    }
+                    _ => Err(("jwks_parse_failed", parse_err)),
+                },
+            }
+        }
+        Err(fetch_err) => match decoded {
+            Some((_, stale)) if s.jwks_serve_stale => {
+                logger::warn!(
+                    "JWKS refetch failed for '{cache_key}'; serving STALE cached keys: {fetch_err}"
+                );
+                Ok(stale.to_vec())
+            }
+            _ => Err(("jwks_fetch_failed", fetch_err)),
+        },
+    }
+}
+
+/// Resolve a publisher's verifying key (as PEM) from its JWKS endpoint: cache-first with a
+/// freshness window; refetch on miss/stale; on refetch failure optionally serve stale keys.
+/// Parse is verified BEFORE the fetched body is written to cache so a malformed 200 response
+/// never evicts a previously good cached entry. Then select the JWK by kid and convert to PEM.
 async fn resolve_jwks_pem(
     service: &Service,
     kid: Option<&str>,
@@ -462,45 +512,15 @@ async fn resolve_jwks_pem(
     cache: &dyn Cache,
     now: i64,
 ) -> std::result::Result<String, (&'static str, String)> {
-    // Cache key = the JWKS endpoint URI (stable per Service).
     let cache_key = service.uri().to_string();
-    let raw = cache.get(&cache_key);
-    let decoded = raw.as_deref().and_then(decode_entry);
-    let fresh = decoded.as_ref().and_then(|(exp, body)| {
-        if now < *exp {
-            Some(body.to_vec())
-        } else {
-            None
-        }
-    });
-
-    let body: Vec<u8> = if let Some(body) = fresh {
-        body
-    } else {
-        match fetch_jwks(service, http, JWKS_TIMEOUT_MS).await {
-            Ok(bytes) => {
-                let _ = cache.save(&cache_key, encode_entry(now + s.jwks_ttl_secs, &bytes));
-                bytes
-            }
-            Err(e) => match decoded {
-                Some((_, stale)) if s.jwks_serve_stale => {
-                    logger::warn!(
-                        "JWKS refetch failed for '{cache_key}'; serving STALE cached keys: {e}"
-                    );
-                    stale.to_vec()
-                }
-                _ => return Err(("jwks_fetch_failed", e)),
-            },
-        }
-    };
+    let body =
+        resolve_jwks_body(&cache_key, s, cache, now, || fetch_jwks(service, http, JWKS_TIMEOUT_MS))
+            .await?;
 
     let jwks = Jwks::parse(&body).map_err(|e| ("jwks_parse_failed", e))?;
-    let key = jwks.select(kid).ok_or_else(|| {
-        (
-            "jwks_no_matching_key",
-            format!("no usable JWK for kid={kid:?}"),
-        )
-    })?;
+    let key = jwks
+        .select(kid)
+        .ok_or_else(|| ("jwks_no_matching_key", format!("no usable JWK for kid={kid:?}")))?;
     jwk::jwk_to_pem(key).map_err(|e| ("jwk_convert_failed", e))
 }
 
@@ -541,10 +561,7 @@ async fn verify_jws_async(
             KeyOutcome::Trusted(n) => return Verdict::Trusted(n),
             KeyOutcome::Reject(code, d) => return Verdict::Rejected(code, d),
             KeyOutcome::TryNext(e) => {
-                last = (
-                    "invalid_signature",
-                    format!("signature did not verify ({e:?})"),
-                )
+                last = ("invalid_signature", format!("signature did not verify ({e:?})"))
             }
         }
     }
@@ -626,10 +643,7 @@ async fn verify_rfc9421_async(
         }
     };
     if !s.allowed_algorithms.iter().any(|a| a == &alg_str) {
-        return Verdict::Rejected(
-            "alg_not_allowed",
-            format!("alg '{alg_str}' not in allowlist"),
-        );
+        return Verdict::Rejected("alg_not_allowed", format!("alg '{alg_str}' not in allowlist"));
     }
     let alg = match rfc9421::alg_from_str(&alg_str) {
         Some(a) => a,
@@ -658,10 +672,7 @@ async fn verify_rfc9421_async(
     if cands.is_empty() {
         return Verdict::Rejected(
             "no_trusted_publisher",
-            format!(
-                "no trusted publisher matches kid={:?} alg={alg_str}",
-                sig.keyid
-            ),
+            format!("no trusted publisher matches kid={:?} alg={alg_str}", sig.keyid),
         );
     }
     let mut last: (&'static str, String) =
@@ -776,10 +787,7 @@ async fn evaluate_async(
             } else {
                 Verdict::Rejected(
                     "signature_absent",
-                    format!(
-                        "no RFC 9421 fields and no '{}' header on {phase}",
-                        s.signature_header
-                    ),
+                    format!("no RFC 9421 fields and no '{}' header on {phase}", s.signature_header),
                 )
             }
         }
@@ -824,21 +832,13 @@ async fn request_filter(
         status: None,
         headers: &hdr,
     };
-    let presented = Presented {
-        jws,
-        sig_input,
-        signature,
-        ctx,
-    };
+    let presented = Presented { jws, sig_input, signature, ctx };
     match evaluate_async(presented, "request", Phase::Request, s, http, cache).await {
         // Detail is logged (logger::warn in decide), never returned to the caller — avoid
         // leaking internal verification detail across the trust boundary.
         Some((code, _detail)) => Flow::Break(
             Response::new(s.reject_status)
-                .with_headers(vec![(
-                    "Content-Type".to_string(),
-                    "application/json".to_string(),
-                )])
+                .with_headers(vec![("Content-Type".to_string(), "application/json".to_string())])
                 .with_body(deny_body(code)),
         ),
         None => Flow::Continue(()),
@@ -865,21 +865,13 @@ async fn response_filter(rs: ResponseState, s: &Settings, http: &HttpClient, cac
         status: Some(status),
         headers: &hdr,
     };
-    let presented = Presented {
-        jws,
-        sig_input,
-        signature,
-        ctx,
-    };
+    let presented = Presented { jws, sig_input, signature, ctx };
     if let Some((code, _detail)) =
         evaluate_async(presented, "response", Phase::Response, s, http, cache).await
     {
         hs.send_response(
             Response::new(s.reject_status)
-                .with_headers(vec![(
-                    "Content-Type".to_string(),
-                    "application/json".to_string(),
-                )])
+                .with_headers(vec![("Content-Type".to_string(), "application/json".to_string())])
                 .with_body(deny_body(code)),
         );
     }
@@ -1018,28 +1010,15 @@ mod tests {
 
     #[test]
     fn accepts_valid_trusted_signature() {
-        let tok = sign(
-            TRUSTED_PRIV,
-            Some("acme-publisher"),
-            Some("pub-key-1"),
-            Some(NOW + 3600),
-            None,
-        );
-        assert_eq!(
-            verify_token(&tok, &settings(), NOW),
-            Verdict::Trusted("acme-publisher".into())
-        );
+        let tok =
+            sign(TRUSTED_PRIV, Some("acme-publisher"), Some("pub-key-1"), Some(NOW + 3600), None);
+        assert_eq!(verify_token(&tok, &settings(), NOW), Verdict::Trusted("acme-publisher".into()));
     }
 
     #[test]
     fn rejects_untrusted_publisher_key() {
-        let tok = sign(
-            UNTRUSTED_PRIV,
-            Some("acme-publisher"),
-            Some("pub-key-1"),
-            Some(NOW + 3600),
-            None,
-        );
+        let tok =
+            sign(UNTRUSTED_PRIV, Some("acme-publisher"), Some("pub-key-1"), Some(NOW + 3600), None);
         match verify_token(&tok, &settings(), NOW) {
             Verdict::Rejected(code, _) => assert_eq!(code, "invalid_signature"),
             v => panic!("expected invalid_signature, got {:?}", v),
@@ -1067,17 +1046,9 @@ mod tests {
                 source: KeySource::Pinned(TRUSTED_PUB.into()),
             },
         ];
-        let tok = sign(
-            TRUSTED_PRIV,
-            Some("acme-publisher"),
-            Some("pub-key-1"),
-            Some(NOW + 3600),
-            None,
-        );
-        assert_eq!(
-            verify_token(&tok, &s, NOW),
-            Verdict::Trusted("acme-publisher".into())
-        );
+        let tok =
+            sign(TRUSTED_PRIV, Some("acme-publisher"), Some("pub-key-1"), Some(NOW + 3600), None);
+        assert_eq!(verify_token(&tok, &s, NOW), Verdict::Trusted("acme-publisher".into()));
     }
 
     /// Hardening: a token whose kid matches NO configured publisher is rejected (not silently
@@ -1099,13 +1070,8 @@ mod tests {
 
     #[test]
     fn rejects_expired_token() {
-        let tok = sign(
-            TRUSTED_PRIV,
-            Some("acme-publisher"),
-            Some("pub-key-1"),
-            Some(NOW - 10),
-            None,
-        );
+        let tok =
+            sign(TRUSTED_PRIV, Some("acme-publisher"), Some("pub-key-1"), Some(NOW - 10), None);
         match verify_token(&tok, &settings(), NOW) {
             Verdict::Rejected(code, _) => assert_eq!(code, "expired"),
             v => panic!("expected expired, got {:?}", v),
@@ -1129,13 +1095,7 @@ mod tests {
 
     #[test]
     fn rejects_publisher_claim_mismatch() {
-        let tok = sign(
-            TRUSTED_PRIV,
-            Some("evilcorp"),
-            Some("pub-key-1"),
-            Some(NOW + 3600),
-            None,
-        );
+        let tok = sign(TRUSTED_PRIV, Some("evilcorp"), Some("pub-key-1"), Some(NOW + 3600), None);
         match verify_token(&tok, &settings(), NOW) {
             Verdict::Rejected(code, _) => assert_eq!(code, "publisher_mismatch"),
             v => panic!("expected publisher_mismatch, got {:?}", v),
@@ -1144,13 +1104,7 @@ mod tests {
 
     #[test]
     fn rejects_missing_publisher_claim() {
-        let tok = sign(
-            TRUSTED_PRIV,
-            None,
-            Some("pub-key-1"),
-            Some(NOW + 3600),
-            None,
-        );
+        let tok = sign(TRUSTED_PRIV, None, Some("pub-key-1"), Some(NOW + 3600), None);
         match verify_token(&tok, &settings(), NOW) {
             Verdict::Rejected(code, _) => assert_eq!(code, "missing_publisher_claim"),
             v => panic!("expected missing_publisher_claim, got {:?}", v),
@@ -1161,13 +1115,8 @@ mod tests {
     fn rejects_alg_not_allowed() {
         let mut s = settings();
         s.allowed_algorithms = vec!["RS256".into()]; // ES256 no longer allowed
-        let tok = sign(
-            TRUSTED_PRIV,
-            Some("acme-publisher"),
-            Some("pub-key-1"),
-            Some(NOW + 3600),
-            None,
-        );
+        let tok =
+            sign(TRUSTED_PRIV, Some("acme-publisher"), Some("pub-key-1"), Some(NOW + 3600), None);
         match verify_token(&tok, &s, NOW) {
             Verdict::Rejected(code, _) => assert_eq!(code, "alg_not_allowed"),
             v => panic!("expected alg_not_allowed, got {:?}", v),
@@ -1198,20 +1147,14 @@ mod tests {
         let mut c = cfg_one_pinned(None, None);
         c.trusted_publishers.as_mut().unwrap()[0].jwks_url =
             Some(svc("https://idp.example.com/jwks"));
-        assert!(
-            Settings::from(&c).is_err(),
-            "pem + jwksUrl together must fail closed"
-        );
+        assert!(Settings::from(&c).is_err(), "pem + jwksUrl together must fail closed");
     }
 
     #[test]
     fn config_rejects_no_key_source() {
         let mut c = cfg_one_pinned(None, None);
         c.trusted_publishers.as_mut().unwrap()[0].public_key_pem = None;
-        assert!(
-            Settings::from(&c).is_err(),
-            "neither pem nor jwksUrl must fail closed"
-        );
+        assert!(Settings::from(&c).is_err(), "neither pem nor jwksUrl must fail closed");
     }
 
     #[test]
@@ -1232,25 +1175,16 @@ mod tests {
     #[test]
     fn config_accepts_mixed_pinned_and_jwks() {
         let mut c = cfg_one_pinned(None, None); // first publisher = pinned PEM
-        c.trusted_publishers
-            .as_mut()
-            .unwrap()
-            .push(TrustedPublishers0Config {
-                name: "okta".into(),
-                jwks_url: Some(svc("https://okta.example.com/jwks")),
-                kid: Some("okta-1".into()),
-                alg: None,
-                public_key_pem: None,
-            });
+        c.trusted_publishers.as_mut().unwrap().push(TrustedPublishers0Config {
+            name: "okta".into(),
+            jwks_url: Some(svc("https://okta.example.com/jwks")),
+            kid: Some("okta-1".into()),
+            alg: None,
+            public_key_pem: None,
+        });
         let s = Settings::from(&c).expect("mixed pinned + jwks is valid");
-        assert!(
-            matches!(s.trusted[0].source, KeySource::Pinned(_)),
-            "first must be pinned"
-        );
-        assert!(
-            matches!(s.trusted[1].source, KeySource::Jwks(_)),
-            "second must be jwks"
-        );
+        assert!(matches!(s.trusted[0].source, KeySource::Pinned(_)), "first must be pinned");
+        assert!(matches!(s.trusted[1].source, KeySource::Jwks(_)), "second must be jwks");
     }
 
     /// Mode C: a top-level vault-bound key (vaultPublisherKeyPem) is merged in as a trusted
@@ -1269,17 +1203,9 @@ mod tests {
         assert_eq!(s.trusted[0].name, "acme-publisher");
         assert!(matches!(s.trusted[0].source, KeySource::Pinned(_)));
         // A real signed token verifies against the vault-sourced key.
-        let tok = sign(
-            TRUSTED_PRIV,
-            Some("acme-publisher"),
-            Some("pub-key-1"),
-            Some(NOW + 3600),
-            None,
-        );
-        assert_eq!(
-            verify_token(&tok, &s, NOW),
-            Verdict::Trusted("acme-publisher".into())
-        );
+        let tok =
+            sign(TRUSTED_PRIV, Some("acme-publisher"), Some("pub-key-1"), Some(NOW + 3600), None);
+        assert_eq!(verify_token(&tok, &s, NOW), Verdict::Trusted("acme-publisher".into()));
     }
 
     #[test]
@@ -1287,30 +1213,22 @@ mod tests {
         let mut c = cfg_one_pinned(None, None);
         c.trusted_publishers = None;
         c.vault_publisher_key_pem = Some(TRUSTED_PUB.to_string()); // name missing
-        assert!(
-            Settings::from(&c).is_err(),
-            "vault key without name must fail closed"
-        );
+        assert!(Settings::from(&c).is_err(), "vault key without name must fail closed");
     }
 
     #[test]
     fn config_no_publisher_at_all_fails() {
         let mut c = cfg_one_pinned(None, None);
         c.trusted_publishers = None; // and no vault key
-        assert!(
-            Settings::from(&c).is_err(),
-            "no array + no vault key must fail closed"
-        );
+        assert!(Settings::from(&c).is_err(), "no array + no vault key must fail closed");
     }
 
     /// The 'auto' and 'rfc9421'/'jws'/observe mechanism strings must all resolve (config guard).
     #[test]
     fn config_resolves_all_mechanisms() {
-        for (m, want) in [
-            ("rfc9421", Mechanism::Rfc9421),
-            ("jws", Mechanism::Jws),
-            ("auto", Mechanism::Auto),
-        ] {
+        for (m, want) in
+            [("rfc9421", Mechanism::Rfc9421), ("jws", Mechanism::Jws), ("auto", Mechanism::Auto)]
+        {
             let mut c = cfg_one_pinned(None, None);
             c.mechanism = Some(m.into());
             assert_eq!(Settings::from(&c).unwrap().mechanism, want, "mechanism {m}");
@@ -1318,20 +1236,13 @@ mod tests {
         // invalid mechanism must fail closed
         let mut bad = cfg_one_pinned(None, None);
         bad.mechanism = Some("sms".into());
-        assert!(
-            Settings::from(&bad).is_err(),
-            "unknown mechanism must fail closed"
-        );
+        assert!(Settings::from(&bad).is_err(), "unknown mechanism must fail closed");
     }
 
     #[test]
     fn observe_mode_does_not_reject() {
         assert_eq!(
-            decide(
-                Verdict::Rejected("signature_absent", "x".into()),
-                "request",
-                false
-            ),
+            decide(Verdict::Rejected("signature_absent", "x".into()), "request", false),
             None
         );
     }
@@ -1380,13 +1291,8 @@ mod tests {
         } ] }))
         .unwrap();
 
-        let token = sign(
-            TRUSTED_PRIV,
-            Some("acme-publisher"),
-            Some("pub-key-1"),
-            Some(NOW + 3600),
-            None,
-        );
+        let token =
+            sign(TRUSTED_PRIV, Some("acme-publisher"), Some("pub-key-1"), Some(NOW + 3600), None);
         let s = settings();
         let p = parse_header(&token, &s).ok().unwrap();
         let pem = {
@@ -1427,13 +1333,8 @@ mod tests {
         // so sign in-test to keep this deterministic). Proves fixture JWKS -> working key.
         use crate::jwk::Jwks;
         let jwks_body = include_bytes!("../tests/fixtures/jwks.json");
-        let token = sign(
-            TRUSTED_PRIV,
-            Some("acme-publisher"),
-            Some("pub-key-1"),
-            Some(NOW + 3600),
-            None,
-        );
+        let token =
+            sign(TRUSTED_PRIV, Some("acme-publisher"), Some("pub-key-1"), Some(NOW + 3600), None);
         let j = Jwks::parse(jwks_body).expect("parse fixture jwks");
         let key = j.select(Some("pub-key-1")).expect("select pub-key-1");
         let pem = jwk::jwk_to_pem(key).expect("convert");
@@ -1453,10 +1354,7 @@ mod tests {
         let (exp, got) = decode_entry(&enc).unwrap();
         assert_eq!(exp, 1_800_000_123);
         assert_eq!(got, body);
-        assert!(
-            decode_entry(&[0u8; 4]).is_none(),
-            "too-short entry must be rejected"
-        );
+        assert!(decode_entry(&[0u8; 4]).is_none(), "too-short entry must be rejected");
     }
 
     /// rejectStatusCode must be in [400, 599]; values outside that range must fail closed.
@@ -1554,6 +1452,185 @@ mod tests {
         assert!(
             check_required_components(&covered, Phase::Response, &s).is_ok(),
             "response signature covering @status should pass the component check"
+        );
+    }
+
+    // ---- Issue #7: JWKS malformed 200 response must NOT pollute the cache ----
+
+    /// A minimal Cache backed by a HashMap. `RefCell` lets us implement the `&self`-only trait
+    /// signature while still mutating the inner map; single-threaded use only (fine for tests).
+    struct MockCache(std::cell::RefCell<std::collections::HashMap<String, Vec<u8>>>);
+
+    impl MockCache {
+        fn new() -> Self {
+            Self(std::cell::RefCell::new(std::collections::HashMap::new()))
+        }
+
+        fn insert(&self, key: &str, value: Vec<u8>) {
+            self.0.borrow_mut().insert(key.to_string(), value);
+        }
+
+        fn get_raw(&self, key: &str) -> Option<Vec<u8>> {
+            self.0.borrow().get(key).cloned()
+        }
+    }
+
+    impl pdk::cache::Cache for MockCache {
+        fn save(&self, key: &str, value: Vec<u8>) -> Result<(), pdk::cache::CacheError> {
+            self.0.borrow_mut().insert(key.to_string(), value);
+            Ok(())
+        }
+
+        fn get(&self, key: &str) -> Option<Vec<u8>> {
+            self.0.borrow().get(key).cloned()
+        }
+
+        fn delete(&self, key: &str) -> Option<Vec<u8>> {
+            self.0.borrow_mut().remove(key)
+        }
+
+        fn purge(&self) {
+            self.0.borrow_mut().clear();
+        }
+    }
+
+    /// Build a Settings with `jwks_serve_stale` set to the given value. The other JWKS-relevant
+    /// fields are set to realistic values; the rest are filler.
+    fn settings_jwks(serve_stale: bool) -> Settings {
+        Settings {
+            mechanism: Mechanism::Jws,
+            verify_request: true,
+            verify_response: false,
+            signature_header: "X-MCP-Server-Signature".into(),
+            allowed_algorithms: vec!["ES256".into()],
+            required_publisher_claim: "publisher".into(),
+            trusted: vec![],
+            enforce: true,
+            reject_status: 403,
+            jwks_ttl_secs: 3600,
+            jwks_serve_stale: serve_stale,
+            required_components: vec![],
+        }
+    }
+
+    /// Pre-load the cache with a stale (expired) but valid JWKS body under `cache_key`.
+    /// "Stale" means `exp_at < now`, so the cache-fresh check fails and a refetch is attempted.
+    fn seed_stale_cache(cache: &MockCache, cache_key: &str, body: &[u8], now: i64) {
+        cache.insert(cache_key, encode_entry(now - 1, body));
+    }
+
+    /// Hardening (issue #7, stale-serve ON): a cache that holds valid JWKS keys (stale) must
+    /// survive a refetch that returns HTTP 200 with malformed JSON. The old body must still be
+    /// accessible and the cache entry must NOT be overwritten with the garbage response.
+    #[tokio::test]
+    async fn jwks_malformed_200_does_not_overwrite_stale_cache_serve_stale_on() {
+        use httpmock::MockServer;
+
+        // Serve invalid JSON from a local mock HTTP server.
+        let server = MockServer::start();
+        let _mock = server.mock(|when, then| {
+            when.method("GET").path("/jwks");
+            then.status(200).header("content-type", "application/json").body("not-valid-json!!!");
+        });
+
+        let good_jwks = include_bytes!("../tests/fixtures/jwks.json");
+        let cache = MockCache::new();
+        let cache_key = format!("http://{}:{}/jwks", server.host(), server.port());
+        let now = NOW; // fixed "now" = 1_800_000_000
+
+        // Seed the cache with a stale but valid entry.
+        seed_stale_cache(&cache, &cache_key, good_jwks, now);
+
+        let s = settings_jwks(true /* serve_stale = true */);
+
+        // Perform the resolution; the fetch closure calls the mock server via reqwest.
+        let result = resolve_jwks_body(&cache_key, &s, &cache, now, || async {
+            let url = cache_key.clone();
+            async move {
+                reqwest::get(&url)
+                    .await
+                    .map_err(|e| format!("reqwest error: {e}"))?
+                    .bytes()
+                    .await
+                    .map(|b| b.to_vec())
+                    .map_err(|e| format!("reqwest body error: {e}"))
+            }
+            .await
+        })
+        .await;
+
+        // With serve_stale = true, we should get the OLD (valid) body back, not an error.
+        assert!(
+            result.is_ok(),
+            "stale-serve should return ok on malformed 200; got: {:?}",
+            result.err()
+        );
+        let returned_body = result.unwrap();
+        assert_eq!(
+            returned_body, good_jwks,
+            "returned body must be the ORIGINAL good JWKS, not the malformed response"
+        );
+
+        // The cache entry must still hold the original good data (not overwritten with garbage).
+        let cached_raw = cache.get_raw(&cache_key).expect("cache must still have an entry");
+        let (_, cached_body) = decode_entry(&cached_raw).expect("cache entry must decode");
+        assert_eq!(
+            cached_body, good_jwks,
+            "cache must NOT have been overwritten with the malformed 200 response"
+        );
+    }
+
+    /// Hardening (issue #7, stale-serve OFF): a cache that holds valid JWKS keys (stale) must
+    /// survive a refetch that returns HTTP 200 with malformed JSON. With stale-serve disabled the
+    /// call must fail with `jwks_parse_failed` and the cache entry must remain untouched.
+    #[tokio::test]
+    async fn jwks_malformed_200_fails_closed_and_does_not_overwrite_cache_serve_stale_off() {
+        use httpmock::MockServer;
+
+        let server = MockServer::start();
+        let _mock = server.mock(|when, then| {
+            when.method("GET").path("/jwks");
+            then.status(200)
+                .header("content-type", "application/json")
+                // Plain garbage that serde_json cannot parse as JWKS JSON.
+                .body("<<<malformed>>>");
+        });
+
+        let good_jwks = include_bytes!("../tests/fixtures/jwks.json");
+        let cache = MockCache::new();
+        let cache_key = format!("http://{}:{}/jwks", server.host(), server.port());
+        let now = NOW;
+
+        seed_stale_cache(&cache, &cache_key, good_jwks, now);
+
+        let s = settings_jwks(false /* serve_stale = false */);
+
+        let result = resolve_jwks_body(&cache_key, &s, &cache, now, || async {
+            let url = cache_key.clone();
+            async move {
+                reqwest::get(&url)
+                    .await
+                    .map_err(|e| format!("reqwest error: {e}"))?
+                    .bytes()
+                    .await
+                    .map(|b| b.to_vec())
+                    .map_err(|e| format!("reqwest body error: {e}"))
+            }
+            .await
+        })
+        .await;
+
+        // With serve_stale = false, the call must fail.
+        assert!(result.is_err(), "stale-serve off + malformed 200 must fail closed; got ok");
+        let (code, _detail) = result.unwrap_err();
+        assert_eq!(code, "jwks_parse_failed", "failure code must be jwks_parse_failed");
+
+        // The cache entry must still hold the original good data.
+        let cached_raw = cache.get_raw(&cache_key).expect("cache must still have an entry");
+        let (_, cached_body) = decode_entry(&cached_raw).expect("cache entry must decode");
+        assert_eq!(
+            cached_body, good_jwks,
+            "cache must NOT have been overwritten with the malformed 200 response"
         );
     }
 }
