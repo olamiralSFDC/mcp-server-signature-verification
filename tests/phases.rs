@@ -67,20 +67,14 @@ async fn harness(
     cfg: serde_json::Value,
     resp_headers: Vec<(&'static str, String)>,
 ) -> anyhow::Result<(TestComposite, String)> {
-    let backend_config = HttpMockConfig::builder()
-        .port(80)
-        .version("latest")
-        .hostname("backend")
-        .build();
+    let backend_config =
+        HttpMockConfig::builder().port(80).version("latest").hostname("backend").build();
     let api_config = ApiConfig::builder()
         .name(name)
         .upstream(&backend_config)
         .path("/mcp/")
         .port(port)
-        .policies([PolicyConfig::builder()
-            .name(POLICY_NAME)
-            .configuration(cfg)
-            .build()])
+        .policies([PolicyConfig::builder().name(POLICY_NAME).configuration(cfg).build()])
         .build();
     let flex_config = FlexConfig::builder()
         .version("1.13.0")
@@ -136,16 +130,10 @@ async fn outbound_valid_server_signature_passes() -> anyhow::Result<()> {
         8085,
         "outboundOk",
         cfg,
-        vec![
-            ("signature-input", resp_sig_input()),
-            ("signature", resp_signature(200)),
-        ],
+        vec![("signature-input", resp_sig_input()), ("signature", resp_signature(200))],
     )
     .await?;
-    let resp = reqwest::Client::new()
-        .get(format!("{url}/mcp/"))
-        .send()
-        .await?;
+    let resp = reqwest::Client::new().get(format!("{url}/mcp/")).send().await?;
     assert_eq!(
         resp.status().as_u16(),
         200,
@@ -161,15 +149,8 @@ async fn outbound_absent_server_signature_is_rejected() -> anyhow::Result<()> {
         "mechanism": "rfc9421", "verifyRequest": false, "verifyResponse": true
     }));
     let (_c, url) = harness(8086, "outboundAbsent", cfg, vec![]).await?;
-    let resp = reqwest::Client::new()
-        .get(format!("{url}/mcp/"))
-        .send()
-        .await?;
-    assert_eq!(
-        resp.status().as_u16(),
-        403,
-        "an unsigned upstream response must be rejected"
-    );
+    let resp = reqwest::Client::new().get(format!("{url}/mcp/")).send().await?;
+    assert_eq!(resp.status().as_u16(), 403, "an unsigned upstream response must be rejected");
     Ok(())
 }
 
@@ -182,15 +163,8 @@ async fn observe_mode_allows_unsigned_request() -> anyhow::Result<()> {
         "mechanism": "rfc9421", "verifyRequest": true, "verifyResponse": false, "enforcement": "observe"
     }));
     let (_c, url) = harness(8087, "observeMode", cfg, vec![]).await?;
-    let resp = reqwest::Client::new()
-        .get(format!("{url}/mcp/"))
-        .send()
-        .await?;
-    assert_eq!(
-        resp.status().as_u16(),
-        200,
-        "observe mode must ALLOW an unsigned request through"
-    );
+    let resp = reqwest::Client::new().get(format!("{url}/mcp/")).send().await?;
+    assert_eq!(resp.status().as_u16(), 200, "observe mode must ALLOW an unsigned request through");
     Ok(())
 }
 
@@ -209,11 +183,7 @@ async fn auto_prefers_rfc9421_when_present() -> anyhow::Result<()> {
         .header("signature", signature_value("GET"))
         .send()
         .await?;
-    assert_eq!(
-        resp.status().as_u16(),
-        200,
-        "auto must verify a present RFC 9421 signature"
-    );
+    assert_eq!(resp.status().as_u16(), 200, "auto must verify a present RFC 9421 signature");
     Ok(())
 }
 

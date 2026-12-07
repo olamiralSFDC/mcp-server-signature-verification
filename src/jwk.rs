@@ -70,11 +70,7 @@ impl Jwks {
         let usable = |k: &&Jwk| k.use_.as_deref() != Some("enc");
         if let Some(kid) = token_kid {
             // Strict: kid was provided — only an exact match is acceptable.
-            return self
-                .keys
-                .iter()
-                .filter(usable)
-                .find(|k| k.kid.as_deref() == Some(kid));
+            return self.keys.iter().filter(usable).find(|k| k.kid.as_deref() == Some(kid));
         }
         // Lenient: no kid in token — use the single key when unambiguous.
         let mut it = self.keys.iter().filter(usable);
@@ -96,9 +92,7 @@ pub fn jwk_to_pem(jwk: &Jwk) -> Result<String, String> {
 }
 
 fn b64url(field: &str, v: &Option<String>) -> Result<Vec<u8>, String> {
-    let s = v
-        .as_deref()
-        .ok_or_else(|| format!("JWK missing '{field}'"))?;
+    let s = v.as_deref().ok_or_else(|| format!("JWK missing '{field}'"))?;
     URL_SAFE_NO_PAD
         .decode(s.trim_end_matches('='))
         .map_err(|e| format!("JWK '{field}' is not valid base64url: {e}"))
@@ -116,8 +110,7 @@ fn rsa_jwk_to_pem(jwk: &Jwk) -> Result<String, String> {
     if key.size() < 256 {
         return Err("RSA key too small (< 2048-bit)".to_string());
     }
-    key.to_public_key_pem(LineEnding::LF)
-        .map_err(|e| format!("RSA SPKI PEM encode failed: {e}"))
+    key.to_public_key_pem(LineEnding::LF).map_err(|e| format!("RSA SPKI PEM encode failed: {e}"))
 }
 
 fn ec_jwk_to_pem(jwk: &Jwk) -> Result<String, String> {
@@ -149,9 +142,7 @@ fn ec_jwk_to_pem(jwk: &Jwk) -> Result<String, String> {
             pk.to_public_key_pem(LineEnding::LF)
                 .map_err(|e| format!("P-384 SPKI PEM encode failed: {e}"))
         }
-        other => Err(format!(
-            "unsupported EC curve '{other}' (only P-256, P-384)"
-        )),
+        other => Err(format!("unsupported EC curve '{other}' (only P-256, P-384)")),
     }
 }
 
@@ -222,21 +213,14 @@ mod tests {
         let token = sign_es256("acme-publisher", "pub-key-1");
         let validator =
             SignatureValidator::new(SigningAlgorithm::Es, SigningKeyLength::Len256, pem).unwrap();
-        assert!(
-            validator.validate(token).is_ok(),
-            "JWK-derived PEM must verify a real JWS"
-        );
+        assert!(validator.validate(token).is_ok(), "JWK-derived PEM must verify a real JWS");
     }
 
     #[test]
     fn ec_jwk_matches_original_pem() {
         // Converting the key's JWK should reproduce the same SPKI PEM as the original file.
         let pem = jwk_to_pem(&ec_jwk_from_pub()).unwrap();
-        assert_eq!(
-            pem.trim(),
-            EC_PUB.trim(),
-            "round-tripped PEM must equal the original"
-        );
+        assert_eq!(pem.trim(), EC_PUB.trim(), "round-tripped PEM must equal the original");
     }
 
     // ---- RSA: derive the JWK (n,e) from a real 2048-bit public key, convert, round-trip ----
@@ -266,11 +250,7 @@ mod tests {
         // Must re-parse as RSA (same decoder pdk-jwt-lib uses) and equal the original key.
         use rsa::pkcs8::DecodePublicKey;
         rsa::RsaPublicKey::from_public_key_pem(&pem).expect("PEM must re-parse as RSA");
-        assert_eq!(
-            pem.trim(),
-            RSA_PUB.trim(),
-            "round-tripped RSA PEM must equal the original"
-        );
+        assert_eq!(pem.trim(), RSA_PUB.trim(), "round-tripped RSA PEM must equal the original");
     }
 
     #[test]
@@ -402,9 +382,7 @@ mod tests {
     /// Issue #8: kid presented but not found in set → must return None (no single-key fallback).
     #[test]
     fn select_kid_mismatch_in_single_key_set_returns_none() {
-        let jwks = Jwks {
-            keys: vec![stub_jwk("a")],
-        };
+        let jwks = Jwks { keys: vec![stub_jwk("a")] };
         assert!(
             jwks.select(Some("b")).is_none(),
             "kid='b' not in set that only has kid='a' → must be None"
@@ -414,9 +392,7 @@ mod tests {
     /// Issue #8: no kid in token + single key in set → single-key fallback still works.
     #[test]
     fn select_no_kid_single_key_set_returns_key() {
-        let jwks = Jwks {
-            keys: vec![stub_jwk("a")],
-        };
+        let jwks = Jwks { keys: vec![stub_jwk("a")] };
         assert_eq!(
             jwks.select(None).unwrap().kid.as_deref(),
             Some("a"),
@@ -427,9 +403,7 @@ mod tests {
     /// Issue #8: kid presented, matches one of multiple keys → correct key returned.
     #[test]
     fn select_kid_match_in_multi_key_set_returns_correct_key() {
-        let jwks = Jwks {
-            keys: vec![stub_jwk("a"), stub_jwk("b")],
-        };
+        let jwks = Jwks { keys: vec![stub_jwk("a"), stub_jwk("b")] };
         assert_eq!(
             jwks.select(Some("a")).unwrap().kid.as_deref(),
             Some("a"),

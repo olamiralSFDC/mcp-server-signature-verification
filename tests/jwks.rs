@@ -68,11 +68,8 @@ async fn harness(
     served_jwks_path: &'static str,
     jwks_body: &'static str,
 ) -> anyhow::Result<(TestComposite, String)> {
-    let backend_config = HttpMockConfig::builder()
-        .port(80)
-        .version("latest")
-        .hostname("backend")
-        .build();
+    let backend_config =
+        HttpMockConfig::builder().port(80).version("latest").hostname("backend").build();
 
     let api_config = ApiConfig::builder()
         .name("mcpApiJwks")
@@ -103,9 +100,7 @@ async fn harness(
     // JWKS endpoint (the policy's outbound call).
     mock.mock_async(|when, then| {
         when.path(served_jwks_path);
-        then.status(200)
-            .header("content-type", "application/json")
-            .body(jwks_body);
+        then.status(200).header("content-type", "application/json").body(jwks_body);
     })
     .await;
     // Upstream MCP response (only reached once the signature verifies).
@@ -141,10 +136,7 @@ async fn get_with_sig(url: &str, jws: &str) -> anyhow::Result<u16> {
 async fn jwks_valid_signature_passes() -> anyhow::Result<()> {
     let (_c, url) = harness("/jwks.json", "/jwks.json", JWKS).await?;
     let status = get_with_sig(&url, VALID_JWS).await?;
-    assert_eq!(
-        status, 202,
-        "key fetched from JWKS must verify the JWS and reach upstream"
-    );
+    assert_eq!(status, 202, "key fetched from JWKS must verify the JWS and reach upstream");
     Ok(())
 }
 
@@ -152,10 +144,7 @@ async fn jwks_valid_signature_passes() -> anyhow::Result<()> {
 async fn jwks_untrusted_key_is_rejected() -> anyhow::Result<()> {
     let (_c, url) = harness("/jwks.json", "/jwks.json", JWKS_UNTRUSTED).await?;
     let status = get_with_sig(&url, VALID_JWS).await?;
-    assert_eq!(
-        status, 403,
-        "a JWKS key that didn't sign the token must be rejected"
-    );
+    assert_eq!(status, 403, "a JWKS key that didn't sign the token must be rejected");
     Ok(())
 }
 
