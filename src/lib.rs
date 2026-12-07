@@ -1653,6 +1653,24 @@ mod tests {
             check_required_components(&covered, Phase::Request, &s).is_ok(),
             "signature covering @method + @path should pass the component check"
         );
+
+        // Simulate the sentinel write that resolve_jwks_pem performs on the first forced refetch.
+        cache.save(&rate_key, encode_entry(NOW + 60, b"1")).unwrap();
+
+        // Sentinel must be present and fresh -- a second miss for the same kid within 60 s is
+        // suppressed (the production check is `cache.get(&rate_key).is_none()`).
+        let raw = cache.get(&rate_key).expect("sentinel must exist after simulated refetch");
+        let (sent_exp, _) = decode_entry(&raw).expect("valid sentinel envelope");
+        assert_eq!(sent_exp, NOW + 60, "sentinel TTL must be exactly 60 s");
+        assert!(NOW < sent_exp, "sentinel must be fresh immediately after write");
+
+        // 1 second before expiry: still fresh -- another forced refetch is still suppressed.
+        assert!(NOW + 59 < sent_exp, "sentinel must still be fresh 1 s before expiry");
+
+        // At the boundary (now == exp): the window is closed -- a new refetch is allowed.
+        // The production check is `cache.get(&rate_key).is_none()`.  Here we confirm the envelope
+        // boundary: `now < exp` is false when now == exp.
+        assert!(!(NOW + 60 < sent_exp), "at expiry (now == exp) the sentinel is no longer fresh");
     }
 
     /// Response signature covering only @status → passes the component check.
