@@ -30,6 +30,8 @@ pub struct Config {
     pub mechanism: Option<String>,
     #[serde(alias = "rejectStatusCode")]
     pub reject_status_code: Option<i64>,
+    #[serde(alias = "requiredComponents")]
+    pub required_components: Option<Vec<String>>,
     #[serde(alias = "requiredPublisherClaim")]
     pub required_publisher_claim: Option<String>,
     #[serde(alias = "signatureHeader")]
