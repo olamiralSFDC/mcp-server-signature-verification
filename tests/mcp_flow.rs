@@ -77,11 +77,8 @@ fn policy_config() -> PolicyConfig {
 }
 
 async fn harness() -> anyhow::Result<(TestComposite, String)> {
-    let backend_config = HttpMockConfig::builder()
-        .port(80)
-        .version("latest")
-        .hostname("backend")
-        .build();
+    let backend_config =
+        HttpMockConfig::builder().port(80).version("latest").hostname("backend").build();
     let api_config = ApiConfig::builder()
         .name("mcpFlowApi")
         .upstream(&backend_config)
@@ -108,9 +105,9 @@ async fn harness() -> anyhow::Result<(TestComposite, String)> {
     let mock = MockServer::connect_async(backend.socket()).await;
     mock.mock_async(|when, then| {
         when.path_contains("/mcp").body_contains("tools/call");
-        then.status(200)
-            .header("content-type", "application/json")
-            .body(r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"item-1"}]}}"#);
+        then.status(200).header("content-type", "application/json").body(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"item-1"}]}}"#,
+        );
     })
     .await;
     Ok((composite, flex_url))
@@ -129,11 +126,7 @@ async fn mcp_tools_call_with_valid_signature_reaches_server() -> anyhow::Result<
         .body(MCP_TOOLS_CALL)
         .send()
         .await?;
-    assert_eq!(
-        resp.status().as_u16(),
-        200,
-        "signed MCP tools/call must reach the MCP server"
-    );
+    assert_eq!(resp.status().as_u16(), 200, "signed MCP tools/call must reach the MCP server");
     let body = resp.text().await?;
     assert!(
         body.contains("\"result\"") && body.contains("item-1"),

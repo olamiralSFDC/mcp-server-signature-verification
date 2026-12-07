@@ -80,11 +80,8 @@ fn policy_config() -> PolicyConfig {
 }
 
 async fn harness() -> anyhow::Result<(TestComposite, String)> {
-    let backend_config = HttpMockConfig::builder()
-        .port(80)
-        .version("latest")
-        .hostname("backend")
-        .build();
+    let backend_config =
+        HttpMockConfig::builder().port(80).version("latest").hostname("backend").build();
     let api_config = ApiConfig::builder()
         .name("mcpApi9421")
         .upstream(&backend_config)
@@ -132,10 +129,7 @@ async fn get_signed(url: &str, sig_input: &str, signature: &str) -> anyhow::Resu
 async fn rfc9421_valid_signature_passes() -> anyhow::Result<()> {
     let (_c, url) = harness().await?;
     let status = get_signed(&url, &sig_input_value(), &signature_value(TRUSTED_PRIV)).await?;
-    assert_eq!(
-        status, 202,
-        "a valid RFC 9421 signature from the trusted key must reach upstream"
-    );
+    assert_eq!(status, 202, "a valid RFC 9421 signature from the trusted key must reach upstream");
     Ok(())
 }
 
@@ -143,16 +137,9 @@ async fn rfc9421_valid_signature_passes() -> anyhow::Result<()> {
 async fn rfc9421_absent_signature_is_rejected() -> anyhow::Result<()> {
     let (_c, url) = harness().await?;
     let client = reqwest::Client::new();
-    let resp = client
-        .get(format!("{url}/mcp/"))
-        .header("content-type", CONTENT_TYPE)
-        .send()
-        .await?;
-    assert_eq!(
-        resp.status().as_u16(),
-        403,
-        "no Signature-Input/Signature must be rejected"
-    );
+    let resp =
+        client.get(format!("{url}/mcp/")).header("content-type", CONTENT_TYPE).send().await?;
+    assert_eq!(resp.status().as_u16(), 403, "no Signature-Input/Signature must be rejected");
     Ok(())
 }
 
@@ -161,9 +148,6 @@ async fn rfc9421_untrusted_key_is_rejected() -> anyhow::Result<()> {
     let (_c, url) = harness().await?;
     // Same covered set + params (same keyid), but signed by an untrusted key.
     let status = get_signed(&url, &sig_input_value(), &signature_value(UNTRUSTED_PRIV)).await?;
-    assert_eq!(
-        status, 403,
-        "a signature from an untrusted key must be rejected"
-    );
+    assert_eq!(status, 403, "a signature from an untrusted key must be rejected");
     Ok(())
 }
