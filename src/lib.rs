@@ -772,6 +772,25 @@ async fn verify_rfc9421_async(
             );
         }
     }
+    // Response-phase guard: a response signature must NOT cover request-derived components
+    // (@method, @path, @authority, @scheme) without the RFC 9421 §4.2 ";req" parameter.
+    // On the response phase ctx.status is Some and those fields resolve to empty strings, so a
+    // signature covering them would silently verify against "" — a correctness trap.
+    // The ";req" variant (parameterized) is separately rejected as unsupported (see rfc9421.rs).
+    if ctx.status.is_some() {
+        const REQUEST_COMPONENTS: &[&str] = &["@method", "@path", "@authority", "@scheme"];
+        for component in &sig.covered {
+            if REQUEST_COMPONENTS.contains(&component.as_str()) {
+                return Verdict::Rejected(
+                    "response_covers_request_component",
+                    format!(
+                        "response signature covers request component {} without ;req",
+                        component
+                    ),
+                );
+            }
+        }
+    }
     // Reconstruct the signature base once (same for every candidate key).
     let base = match rfc9421::signature_base(&sig, ctx) {
         Ok(b) => b,
@@ -1645,6 +1664,7 @@ mod tests {
         assert_eq!(exp, 1_800_000_123);
         assert_eq!(got, body);
         assert!(decode_entry(&[0u8; 4]).is_none(), "too-short entry must be rejected");
+<<<<<<< HEAD
     }
 
     // ---- RFC 9421 minimum covered-component checks (issue #3) ----

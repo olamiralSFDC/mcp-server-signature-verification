@@ -156,10 +156,16 @@ pub fn signature_base(sig: &Sig9421, ctx: &MessageCtx) -> Result<String, Base942
 
 /// Resolve a single covered component's value from the message context.
 fn component_value(id: &str, ctx: &MessageCtx) -> Result<String, Base9421Error> {
-    // Derived components start with '@'. Parameterized ids (e.g. `"@query-param";name="x"`) are not
-    // supported in this build — reject rather than silently mis-handle.
+    // Derived components start with '@'. Parameterized ids (e.g. `"@query-param";name="x"` or the
+    // request-binding `;req` parameter from RFC 9421 §4.2) are not supported in this build —
+    // reject rather than silently mis-handle. The `;req` form is specifically used to bind a
+    // response signature to a request component, which this policy version does not support:
+    // response signatures must cover @status and content-digest rather than request path/method.
     if id.contains(';') {
-        return Err(Base9421Error::Unsupported(format!("parameterized component '{id}'")));
+        return Err(Base9421Error::Unsupported(format!(
+            "parameterized components (;req) are not yet supported; \
+             response signatures cannot bind to request path/method in this version (component '{id}')"
+        )));
     }
     match id {
         "@method" => Ok(ctx.method.to_ascii_uppercase()),
@@ -422,6 +428,38 @@ mod tests {
         );
     }
 
+    /// Issue #11: in the response phase, ctx.method/path/authority/scheme are set to "" because
+    /// those request-target components are unavailable on the response path. A signature covering
+    /// @path without the RFC 9421 §4.2 ";req" parameter would silently verify against "" — a
+    /// correctness trap. This test documents that raw component_value returns "" for @path in a
+    /// response-phase ctx, confirming the silent-success trap that lib.rs's response-phase guard
+    /// (verify_rfc9421_async, ctx.status.is_some() check) prevents.
+    #[test]
+    fn response_ctx_path_resolves_to_empty_string() {
+        let h = headers_fn(&[]);
+        // Response-phase ctx: status is set, request-target fields are intentionally blank.
+        let ctx = MessageCtx {
+            method: "",
+            authority: "",
+            scheme: "",
+            path: "",
+            query: None,
+            status: Some(200),
+            headers: &h,
+        };
+        let si = r#"sig1=("@path");created=1;keyid="k";alg="ecdsa-p256-sha256""#;
+        let s = parse(si, "sig1=:YWJj:", None).unwrap();
+        let base = signature_base(&s, &ctx).unwrap();
+        // @path resolves to "" — not a useful value to protect, confirming the guard is necessary.
+        assert!(
+            base.starts_with("\"@path\": \n"),
+            "response ctx: @path resolves to empty string — base: {base:?}"
+        );
+        // lib.rs rejects this before reaching signature_base via the response_covers_request_component
+        // check (ctx.status.is_some() && component in [@method, @path, @authority, @scheme]).
+        assert!(s.covered.contains(&"@path".to_string()));
+    }
+
     #[test]
     fn rsa_v1_5_round_trip_verifies() {
         // End-to-end for the rsa-v1_5-sha256 algorithm path (PKCS#1 v1.5).
@@ -515,5 +553,30 @@ mod tests {
         }
         impl CryptoRng for Z {}
         Z(0x1234_5678)
+    }
+
+    /// Issue #11: in the response phase, ctx.method/path/authority/scheme are set to "" because
+    /// those request-target components are unavailable on the response path. A signature covering
+    /// @path without the RFC 9421 §4.2 ";req" parameter would silently verify against "" — a
+    /// correctness trap. This test documents that raw component_value returns "" for @path in a
+    /// response-phase ctx, confirming the silent-success trap that lib.rs's response-phase guard
+    /// (verify_rfc9421_async, ctx.status.is_some() check) prevents.
+    #[test]
+    fn response_ctx_path_resolves_to_empty_string() {
+        let h = headers_fn(&[]);
+        let ctx = MessageCtx {
+            method: "",
+            authority: "",
+            scheme: "",
+            path: "",
+            query: None,
+            status: Some(200),
+            headers: &h,
+        };
+        assert_eq!(
+            component_value("@path", &ctx).unwrap(),
+            "",
+            "@path in a response ctx must resolve to empty string"
+        );
     }
 }
