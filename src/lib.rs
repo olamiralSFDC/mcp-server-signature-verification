@@ -27,6 +27,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use sha2::{Digest, Sha256};
 
 use pdk::cache::{Cache, CacheBuilder};
 use pdk::hl::*;
@@ -855,6 +858,83 @@ fn deny_body(code: &str) -> String {
     format!("{{\"error\":\"mcp_server_signature_verification_failed\",\"reason\":\"{code}\"}}")
 }
 
+/// Return `true` if `"content-digest"` appears in the covered-component list of the
+/// Signature-Input value. This is the signal that body-digest verification is required.
+fn sig_input_covers_content_digest(sig_input: Option<&str>) -> bool {
+    let Some(si) = sig_input else {
+        return false;
+    };
+    let open = match si.find('(') {
+        Some(i) => i,
+        None => return false,
+    };
+    let close = match si[open..].find(')') {
+        Some(i) => open + i,
+        None => return false,
+    };
+    si[open + 1..close]
+        .split_whitespace()
+        .map(|t| t.trim().trim_matches('"').to_ascii_lowercase())
+        .any(|t| t == "content-digest")
+}
+
+/// Verify the `Content-Digest` header value against the SHA-256 of `body`.
+///
+/// Returns `Some(Verdict::Rejected(...))` when:
+///   * content-digest is covered and the header is absent, or
+///   * the sha-256 entry in the header does not match the actual body hash.
+/// Returns `None` when content-digest is not covered, or when it matches.
+///
+/// Wire format per RFC 9530: `sha-256=:<base64>:`.
+fn check_content_digest(covered: bool, cd_header: Option<&str>, body: &[u8]) -> Option<Verdict> {
+    if !covered {
+        return None;
+    }
+    // content-digest is covered: the header MUST be present.
+    let cd_value = match cd_header {
+        Some(v) if !v.trim().is_empty() => v.trim(),
+        _ => {
+            return Some(Verdict::Rejected(
+                "content_digest_missing",
+                "content-digest is a covered component but the header is absent".to_string(),
+            ))
+        }
+    };
+
+    // Compute actual SHA-256 of the body.
+    let actual_b64 = B64.encode(Sha256::digest(body));
+    let expected_token = format!("sha-256=:{actual_b64}:");
+
+    // The header may carry multiple hash entries separated by commas (RFC 9530 §2).
+    // We require at least one sha-256 entry and all present sha-256 entries must match.
+    let mut found_sha256 = false;
+    for entry in cd_value.split(',') {
+        let entry = entry.trim();
+        if !entry.starts_with("sha-256=") {
+            continue; // skip non-sha-256 entries (e.g. sha-512=:...:)
+        }
+        found_sha256 = true;
+        if entry != expected_token {
+            return Some(Verdict::Rejected(
+                "content_digest_mismatch",
+                format!(
+                    "body digest does not match content-digest header \
+                     (expected {expected_token} but header has {entry})"
+                ),
+            ));
+        }
+    }
+
+    if !found_sha256 {
+        return Some(Verdict::Rejected(
+            "content_digest_mismatch",
+            "content-digest header contains no sha-256 entry".to_string(),
+        ));
+    }
+
+    None // digest verified OK
+}
+
 async fn request_filter(
     rs: RequestState,
     s: &Settings,
@@ -878,7 +958,47 @@ async fn request_filter(
     let jws = hs.handler().header(&s.signature_header);
     let sig_input = hs.handler().header(SIG_INPUT_HEADER);
     let signature = hs.handler().header(SIG_HEADER);
-    let hdr = |name: &str| hs.handler().header(name);
+    let cd_covered = sig_input_covers_content_digest(sig_input.as_deref());
+    let cd_header = hs.handler().header("content-digest");
+    // Pre-collect all headers before potentially advancing to body state.
+    // The rfc9421 MessageCtx closure is built from this snapshot so it remains valid after any
+    // state transition (into_body_state consumes the headers state).
+    let all_headers: Vec<(String, String)> = hs.handler().headers();
+    let has_body = hs.contains_body();
+
+    // If content-digest is a covered component, buffer the body and verify the hash now,
+    // before the signature check. The body-state transition MUST happen before we borrow
+    // all_headers for the ctx closure below.
+    let cd_verdict: Option<Verdict> = if cd_covered && has_body {
+        let bs = hs.into_body_state().await;
+        let body = bs.handler().body();
+        check_content_digest(true, cd_header.as_deref(), &body)
+    } else {
+        // No body or content-digest not covered — advance past headers state without buffering.
+        drop(hs);
+        // content-digest covered but body is absent → check with an empty slice (the header must
+        // still be present and must match the well-known SHA-256 of an empty payload).
+        check_content_digest(cd_covered, cd_header.as_deref(), &[])
+    };
+
+    // Reject immediately if the content-digest check failed (before even checking the signature).
+    if let Some(v) = cd_verdict {
+        if let Some((code, _detail)) = decide(v, "request", s.enforce) {
+            return Flow::Break(
+                Response::new(s.reject_status)
+                    .with_headers(vec![(
+                        "Content-Type".to_string(),
+                        "application/json".to_string(),
+                    )])
+                    .with_body(deny_body(code)),
+            );
+        }
+    }
+
+    // Build the RFC 9421 MessageCtx from the pre-collected headers snapshot.
+    let hdr = |name: &str| {
+        all_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
+    };
     let ctx = rfc9421::MessageCtx {
         method: &method,
         authority: &authority,
@@ -910,8 +1030,71 @@ async fn response_filter(rs: ResponseState, s: &Settings, http: &HttpClient, cac
     let jws = hs.handler().header(&s.signature_header);
     let sig_input = hs.handler().header(SIG_INPUT_HEADER);
     let signature = hs.handler().header(SIG_HEADER);
-    let hdr = |name: &str| hs.handler().header(name);
+    let cd_covered = sig_input_covers_content_digest(sig_input.as_deref());
+    let cd_header = hs.handler().header("content-digest");
+    // Pre-collect all headers before potentially advancing to body state.
+    let all_headers: Vec<(String, String)> = hs.handler().headers();
+    let has_body = hs.contains_body();
+
+    // If content-digest is covered but the header is absent, reject while still in headers state
+    // (the only phase where send_response is straightforwardly available).
+    if cd_covered && cd_header.as_ref().map_or(true, |v| v.trim().is_empty()) {
+        if let Some((code, _detail)) = decide(
+            Verdict::Rejected(
+                "content_digest_missing",
+                "content-digest is a covered component but the header is absent".to_string(),
+            ),
+            "response",
+            s.enforce,
+        ) {
+            hs.send_response(
+                Response::new(s.reject_status)
+                    .with_headers(vec![(
+                        "Content-Type".to_string(),
+                        "application/json".to_string(),
+                    )])
+                    .with_body(deny_body(code)),
+            );
+            return;
+        }
+    }
+
+    // If content-digest is covered and the header is present, buffer the body and verify the hash.
+    // Advancing to body state consumes `hs` (and hence the send_response path from headers phase).
+    let cd_mismatch_in_enforce = if cd_covered && has_body {
+        let bs = hs.into_body_state().await;
+        let body = bs.handler().body();
+        match check_content_digest(true, cd_header.as_deref(), &body) {
+            Some(v) => {
+                if let Some((code, _)) = decide(v, "response", s.enforce) {
+                    // Replace the upstream response body with the error message.
+                    // Status code remains unchanged — PDK response-body-phase constraint.
+                    logger::warn!(
+                        "MCP content-digest MISMATCH on response [{code}]: \
+                         replacing body (status code unchanged — PDK body-phase constraint)"
+                    );
+                    let _ = bs.handler().set_body(deny_body(code).as_bytes());
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
+        }
+    } else {
+        drop(hs);
+        false
+    };
+
+    if cd_mismatch_in_enforce {
+        return;
+    }
+
+    // Build the RFC 9421 MessageCtx from the pre-collected headers snapshot.
     // On the response phase only @status and fields are available (no request-target components).
+    let hdr = |name: &str| {
+        all_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
+    };
     let ctx = rfc9421::MessageCtx {
         method: "",
         authority: "",
