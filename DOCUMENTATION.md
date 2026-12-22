@@ -1,6 +1,6 @@
 # MCP Server Signature Verification — Policy Documentation
 
-Supply-chain provenance for MCP — verifies that an upstream MCP server is an authentic, trusted publisher and has not been tampered with, before the gateway routes any traffic to it.
+Supply-chain provenance for MCP — verifies that a request or response carries a valid signature from a trusted MCP publisher and, when the signature covers `content-digest`, that the body has not been tampered with.
 
 ---
 
@@ -19,6 +19,7 @@ Supply-chain provenance for MCP — verifies that an upstream MCP server is an a
 7. [Policy ordering and path rewrites](#policy-ordering-and-path-rewrites)
 8. [Examples](#examples)
    - [Mode A — Pinned PEM, RFC 9421](#mode-a--pinned-pem-rfc-9421)
+   - [Require body binding with content-digest](#require-body-binding-with-content-digest)
    - [Mode B — JWKS URL with key rotation](#mode-b--jwks-url-with-key-rotation)
    - [Mode C — Vault-bound key](#mode-c--vault-bound-key-example)
    - [Multiple trusted publishers](#multiple-trusted-publishers)
@@ -34,7 +35,7 @@ Supply-chain provenance for MCP — verifies that an upstream MCP server is an a
 
 ## Overview
 
-**MCP Server Signature Verification** provides cryptographic publisher authentication for MCP servers at the gateway layer. Before the gateway forwards a request to — or accepts a response from — an upstream MCP server, it verifies a digital signature proving the server belongs to a known, trusted publisher and that the signed content has not been modified in transit.
+**MCP Server Signature Verification** provides cryptographic publisher authentication for MCP servers at the gateway layer. Depending on configuration, the gateway verifies a digital signature on the request, on the upstream response, or on both. The signature proves the sender is a known, trusted publisher; when it covers `content-digest`, it also proves the body was not modified in transit. A message that fails verification is replaced by a local error response and is never delivered to the other side.
 
 The policy gates access at the transport level, independent of the caller's identity. It answers the question: *"Is this MCP server who it claims to be?"* rather than *"Is this caller allowed to use these tools?"* (which is the domain of MCP access control policies).
 
@@ -61,8 +62,10 @@ At policy load time, the trusted publisher configuration is compiled into an in-
 1. Reads the signature from the HTTP message (RFC 9421 `Signature` / `Signature-Input` headers, or the configured JWS header).
 2. Looks up the publisher claim in the signature payload and resolves the matching trusted publisher entry.
 3. Fetches or uses the cached public key (Mode A: from config; Mode B: from JWKS; Mode C: from vault).
-4. Verifies the cryptographic signature, checks the algorithm is in the allowlist (anti-downgrade), and validates temporal claims (`exp`, `nbf`).
-5. On failure: returns HTTP `403` (enforce) or logs and continues (observe).
+4. Checks the algorithm is in the allowlist (anti-downgrade) and, for RFC 9421, that the signature covers the required components (`@method` + `@path` on requests, `@status` on responses, or `requiredComponents`).
+5. Verifies the cryptographic signature and its validity window: RFC 9421 `created` / `expires` (`expires` is mandatory and `expires - created` may not exceed 300 seconds), or JWS `exp` / optional `nbf`.
+6. If the signature covers `content-digest`, hashes the body and compares it with the signed digest.
+7. On failure: returns the configured status (default `403`) when `enforcement: enforce` — on both the request and response legs — or logs and continues when `enforcement: observe`.
 
 ---
 
@@ -157,7 +160,7 @@ Publishers in the same `trustedPublishers` array may mix modes freely.
 
 **Supported algorithms:** `ecdsa-p256-sha256`, `ecdsa-p384-sha384`, `rsa-pss-sha512`, and others in the `allowedAlgorithms` list.
 
-This is the recommended mechanism — it is standards-conformant, covers HTTP components in the message rather than a separate payload, and provides strong protection against replay and tampering.
+This is the recommended mechanism — it is standards-conformant, covers HTTP components in the message rather than a separate payload, and, with `content-digest` covered, binds the body. Signatures are short-lived (`expires` is mandatory, at most 300 seconds after `created`), which bounds replay.
 
 > **Response signature component restriction:** Response signatures cannot reference request-derived components (`@method`, `@path`, `@authority`, `@scheme`) in this policy version. These fields are unavailable on the response phase and their RFC 9421 §4.2 request-binding parameter (`;req`) is not yet supported. Response signatures should cover `@status` and `content-digest`.
 
@@ -226,6 +229,31 @@ Verify the upstream MCP server's response using a pinned EC public key. This is 
 ```
 
 **When to use:** Development, test environments, or production when the publisher does not rotate keys frequently and the operational overhead of redeploying the policy on key rotation is acceptable.
+
+### Require body binding with `content-digest`
+
+Require every response signature to cover `content-digest`, so a tampered body is rejected even if the headers are intact:
+
+```yaml
+- policyRef:
+    name: mcp-server-signature-verification-flex
+  config:
+    verifyResponse: true
+    mechanism: rfc9421
+    requiredComponents:
+      - "@status"
+      - content-digest
+    enforcement: enforce
+    trustedPublishers:
+      - name: acme-mcp-server
+        kid: pub-key-1
+        publicKeyPem: |
+          -----BEGIN PUBLIC KEY-----
+          ...
+          -----END PUBLIC KEY-----
+```
+
+The upstream must send a `Content-Digest` header ([RFC 9530](https://www.rfc-editor.org/rfc/rfc9530), e.g. `sha-256=:<base64>:`) and cover it in `Signature-Input`. A missing header, a missing component, or a body that does not hash to the signed digest returns `rejectStatusCode`. `requiredComponents` replaces the built-in minimum for **both** phases, so if you also enable `verifyRequest`, include the request components you need (e.g. `@method`, `@path`).
 
 ### Mode B — JWKS URL with key rotation
 
@@ -361,7 +389,8 @@ Switch to `enforcement: enforce` once the gateway logs confirm expected behavior
 The gateway verifies; the MCP server signs. The signing implementation is outside the scope of this policy, but the requirements are:
 
 **For RFC 9421:**
-- Sign the agreed HTTP components (at minimum `@method`, `@path`, and a content digest for responses with a body).
+- Sign at least the required components: `@method` and `@path` for requests, `@status` for responses (response signatures cannot cover `@method`, `@path`, `@authority` or `@scheme`). Add `content-digest` to bind the body.
+- Include `created` and `expires` in `Signature-Input`; `expires` is mandatory and `expires - created` must not exceed 300 seconds.
 - Include a `keyid` parameter in `Signature-Input` matching the `kid` configured in `trustedPublishers`.
 - Use an algorithm in the `allowedAlgorithms` list.
 
@@ -431,7 +460,9 @@ Apply the **definition** asset in API Manager, not the `-flex` implementation as
 | All responses rejected (403) | No trusted publisher matches the signature's publisher claim. | Check that the `name` in `trustedPublishers` matches the `publisher` claim in the signature payload exactly. |
 | `InternalFailure` on JWKS fetch (Mode B) | The JWKS endpoint is unreachable when the policy loads. | Ensure the gateway container can reach the JWKS URL. For local mode, attach the network at container start (`docker run --network`), not afterward. |
 | `invalid algorithm` rejection | The signature's algorithm is not in `allowedAlgorithms`. | Add the algorithm to `allowedAlgorithms`, or reconfigure the publisher to sign with an accepted algorithm. |
-| `token expired` rejection | The JWS `exp` claim is in the past. | The publisher must mint short-lived JWS tokens and refresh them. Check clock synchronization between the publisher and gateway. |
+| `token expired` / signature expired rejection | The JWS `exp` (or RFC 9421 `expires`) is in the past. | The publisher must mint short-lived signatures and refresh them. Check clock synchronization between the publisher and gateway. |
+| Valid-looking RFC 9421 signature rejected | The signature omits `expires`, has `expires - created` above 300 s, or does not cover the required components. | Add `expires`, keep the lifetime at or below 300 s, and cover `@method` + `@path` (request) or `@status` (response), or whatever `requiredComponents` lists. |
+| Response with `content-digest` rejected | The body does not hash to the signed digest, or the `Content-Digest` header is missing. | Compute the digest over the exact bytes sent and make sure no intermediary re-encodes the body. |
 | `kid not found` rejection | The signature's `kid` does not match any key in the JWKS or the configured entry. | Verify the `kid` in `trustedPublishers[].kid` matches what the publisher puts in the signature. For JWKS, confirm the JWKS document contains a key with that `kid`. |
 | Policy refuses to load | No trusted publisher configured, or both `verifyRequest` and `verifyResponse` are `false`. | Ensure at least one publisher is in `trustedPublishers` (or `vaultPublisherKeyPem` is set), and at least one phase is enabled. |
 | Config change does not take effect immediately | The gateway polls for config updates. | Wait ~15–30 seconds after saving and retry. |
@@ -444,9 +475,11 @@ Apply the **definition** asset in API Manager, not the `-flex` implementation as
 
 **Body content is not bound unless `content-digest` is included in the covered components.** RFC 9421 signatures cover only the HTTP message components explicitly listed in `Signature-Input`. If the publisher does not include `content-digest` (see [RFC 9530](https://www.rfc-editor.org/rfc/rfc9530)) in the signed components, the response body can be modified in transit without invalidating the signature.
 
-**`exp` / expiry is mandatory.** The policy enforces temporal claims (`exp`, and optionally `nbf`). A signature without `exp` is rejected. Publishers must mint short-lived signatures and refresh them; there is no built-in replay window beyond the expiry timestamp.
+**Expiry is mandatory.** RFC 9421 signatures must carry `created` and `expires`, and `expires - created` may not exceed 300 seconds; JWS tokens must carry `exp` (`nbf` is optional). A signature without them is rejected. Publishers must mint short-lived signatures and refresh them.
 
-**Replay protection depends on the signature's expiry window.** If a valid signature is captured and replayed within the same expiry window, the policy cannot distinguish the replay from the original. To reduce the window, use short-lived signatures (e.g. 60–300 seconds) and pair with a nonce header included in the signed components.
+**Replay inside the validity window is not detected.** If a valid signature is captured and replayed before it expires, the policy cannot distinguish the replay from the original. To reduce the window, use short-lived signatures (e.g. 60–300 seconds) and pair with a nonce or request-unique header included in the signed components.
+
+**The policy does not inspect message content.** It proves who signed the message, not that the call is allowed; it does not parse MCP messages or authorize tool calls.
 
 ### JWS vs RFC 9421 — when to choose each?
 
@@ -492,7 +525,7 @@ For zero-downtime rotation with Mode B, publish the new key to the JWKS *before*
 
 ### What is the recommended policy ordering?
 
-Place this policy **after** any authentication/authorization policies (e.g. JWT Validation, MCP Simplified ABAC) in the policy chain. Signature verification is about publisher identity (the upstream server), not caller authorization. A typical chain:
+Signature verification is about publisher identity, not caller authorization, so it is independent of JWT Validation and MCP Simplified ABAC. The one hard rule is to apply it **before** any policy that rewrites the request path or `Host` header (see [Policy ordering and path rewrites](#policy-ordering-and-path-rewrites)). A typical chain:
 
 ```
 Caller -> JWT Validation -> MCP Simplified ABAC -> MCP Server Signature Verification -> MCP server
