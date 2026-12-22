@@ -19,6 +19,8 @@
 //
 // Mode C (platform secret/vault) is the next planned source and layers onto resolve_key().
 
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 mod generated;
 mod jwk;
 mod rfc9421;
@@ -196,7 +198,7 @@ impl Settings {
             other => return Err(anyhow!("Invalid mechanism value: {other}")),
         };
         let reject_status = config.reject_status_code.unwrap_or(403) as u32;
-        if reject_status < 400 || reject_status > 599 {
+        if !(400..=599).contains(&reject_status) {
             return Err(anyhow!(
                 "rejectStatusCode must be between 400 and 599, got {}",
                 reject_status
@@ -480,78 +482,6 @@ fn set_jwks_backoff(cache: &dyn Cache, endpoint_uri: &str, now: i64) {
 
 /// Resolve a publisher's verifying key (as PEM) from its JWKS endpoint: cache-first with a
 /// freshness window; refetch on miss/stale; on refetch failure optionally serve stale keys.
-/// Then select the JWK by kid and convert it to SPKI PEM.
-/// Inner implementation of JWKS body resolution, parameterised on the fetch side-effect so the
-/// cache-correctness invariants (parse BEFORE cache write; stale fallback on parse failure) can
-/// be tested without the PDK Wasm host.
-///
-/// `fetch_fn` is an async closure `() -> Result<Vec<u8>, String>` that performs the actual HTTP
-/// call; at runtime it delegates to `fetch_jwks`; in unit tests it is replaced by a closure that
-/// calls a local `httpmock` server.
-async fn resolve_jwks_body<F, Fut>(
-    cache_key: &str,
-    s: &Settings,
-    cache: &dyn Cache,
-    now: i64,
-    fetch_fn: F,
-) -> std::result::Result<Vec<u8>, (&'static str, String)>
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = std::result::Result<Vec<u8>, String>>,
-{
-    let raw = cache.get(cache_key);
-    let decoded = raw.as_deref().and_then(decode_entry);
-    let fresh = decoded.as_ref().and_then(
-        |(exp, body)| {
-            if now < *exp {
-                Some(body.to_vec())
-            } else {
-                None
-            }
-        },
-    );
-
-    if let Some(body) = fresh {
-        return Ok(body);
-    }
-
-    // Cache miss or stale entry — fetch from the endpoint.
-    match fetch_fn().await {
-        Ok(bytes) => {
-            // Parse BEFORE caching: a malformed 200 response must NOT pollute the cache.
-            // If parsing fails we fall through to the stale-serve path (or fail-closed),
-            // exactly as we would for a network error.
-            match Jwks::parse(&bytes) {
-                Ok(_) => {
-                    let _ = cache.save(cache_key, encode_entry(now + s.jwks_ttl_secs, &bytes));
-                    Ok(bytes)
-                }
-                Err(parse_err) => match decoded {
-                    Some((_, stale)) if s.jwks_serve_stale => {
-                        logger::warn!(
-                            "JWKS response from '{cache_key}' is not valid JWKS \
-                             (parse error: {parse_err}); serving STALE cached keys"
-                        );
-                        Ok(stale.to_vec())
-                    }
-                    _ => Err(("jwks_parse_failed", parse_err)),
-                },
-            }
-        }
-        Err(fetch_err) => match decoded {
-            Some((_, stale)) if s.jwks_serve_stale => {
-                logger::warn!(
-                    "JWKS refetch failed for '{cache_key}'; serving STALE cached keys: {fetch_err}"
-                );
-                Ok(stale.to_vec())
-            }
-            _ => Err(("jwks_fetch_failed", fetch_err)),
-        },
-    }
-}
-
-/// Resolve a publisher's verifying key (as PEM) from its JWKS endpoint: cache-first with a
-/// freshness window; refetch on miss/stale; on refetch failure optionally serve stale keys.
 /// Parse is verified BEFORE the fetched body is written to cache so a malformed 200 response
 /// never evicts a previously good cached entry. Then select the JWK by kid and convert to PEM.
 async fn resolve_jwks_pem(
@@ -592,8 +522,7 @@ async fn resolve_jwks_pem(
                 // Parse BEFORE caching: a malformed 200 response must NOT pollute the cache.
                 match Jwks::parse(&bytes) {
                     Ok(_) => {
-                        let _ =
-                            cache.save(&cache_key, encode_entry(now + s.jwks_ttl_secs, &bytes));
+                        let _ = cache.save(&cache_key, encode_entry(now + s.jwks_ttl_secs, &bytes));
                         bytes
                     }
                     Err(parse_err) => {
@@ -721,6 +650,14 @@ fn check_required_components(
     Ok(())
 }
 
+/// Per-request runtime handles shared by the verification paths.
+#[derive(Clone, Copy)]
+struct Runtime<'a> {
+    now: i64,
+    http: &'a HttpClient,
+    cache: &'a dyn Cache,
+}
+
 /// RFC 9421 mechanism (primary): verify an HTTP Message Signature presented via the
 /// `Signature-Input` + `Signature` fields. `sig_input`/`signature` are the raw field values;
 /// `ctx` carries the HTTP components (supplied by the filter). Reuses the shared trust model
@@ -732,10 +669,9 @@ async fn verify_rfc9421_async(
     ctx: &rfc9421::MessageCtx<'_>,
     phase: Phase,
     s: &Settings,
-    now: i64,
-    http: &HttpClient,
-    cache: &dyn Cache,
+    rt: &Runtime<'_>,
 ) -> Verdict {
+    let Runtime { now, http, cache } = *rt;
     let sig = match rfc9421::parse(sig_input, signature, None) {
         Ok(s) => s,
         Err(e) => return Verdict::Rejected("malformed_signature", format!("{e:?}")),
@@ -885,62 +821,41 @@ async fn evaluate_async(
     http: &HttpClient,
     cache: &dyn Cache,
 ) -> Option<(&'static str, String)> {
-    let has_9421 = p.sig_input.as_deref().is_some_and(|v| !v.is_empty())
-        && p.signature.as_deref().is_some_and(|v| !v.is_empty());
-    let has_jws = p.jws.as_deref().is_some_and(|v| !v.is_empty());
+    let rt = Runtime { now: now_unix(), http, cache };
+    let rfc9421 = match (p.sig_input.as_deref(), p.signature.as_deref()) {
+        (Some(si), Some(sg)) if !si.is_empty() && !sg.is_empty() => Some((si, sg)),
+        _ => None,
+    };
+    let jws = p.jws.as_deref().filter(|t| !t.is_empty());
 
-    let verdict = match s.mechanism {
-        Mechanism::Rfc9421 => {
-            if has_9421 {
-                verify_rfc9421_async(
-                    p.sig_input.as_deref().unwrap(),
-                    p.signature.as_deref().unwrap(),
-                    &p.ctx,
-                    phase_enum,
-                    s,
-                    now_unix(),
-                    http,
-                    cache,
-                )
-                .await
-            } else {
-                Verdict::Rejected(
-                    "signature_absent",
-                    format!("no Signature-Input/Signature on {phase}"),
-                )
-            }
+    let verdict = match (s.mechanism, rfc9421, jws) {
+        (Mechanism::Rfc9421 | Mechanism::Auto, Some((si, sg)), _) => {
+            verify_rfc9421_async(si, sg, &p.ctx, phase_enum, s, &rt).await
         }
-        Mechanism::Jws => match &p.jws {
-            Some(tok) if !tok.is_empty() => verify_jws_async(tok, s, now_unix(), http, cache).await,
-            _ => Verdict::Rejected(
-                "signature_absent",
-                format!("no '{}' header on {phase}", s.signature_header),
-            ),
-        },
-        Mechanism::Auto => {
-            if has_9421 {
-                verify_rfc9421_async(
-                    p.sig_input.as_deref().unwrap(),
-                    p.signature.as_deref().unwrap(),
-                    &p.ctx,
-                    phase_enum,
-                    s,
-                    now_unix(),
-                    http,
-                    cache,
-                )
-                .await
-            } else if has_jws {
-                verify_jws_async(p.jws.as_deref().unwrap(), s, now_unix(), http, cache).await
-            } else {
-                Verdict::Rejected(
-                    "signature_absent",
-                    format!("no RFC 9421 fields and no '{}' header on {phase}", s.signature_header),
-                )
-            }
+        (Mechanism::Rfc9421, None, _) => Verdict::Rejected(
+            "signature_absent",
+            format!("no Signature-Input/Signature on {phase}"),
+        ),
+        (Mechanism::Jws | Mechanism::Auto, None, Some(tok)) => {
+            verify_jws_async(tok, s, rt.now, http, cache).await
         }
+        (Mechanism::Jws, _, Some(tok)) => verify_jws_async(tok, s, rt.now, http, cache).await,
+        (Mechanism::Jws, _, None) => Verdict::Rejected(
+            "signature_absent",
+            format!("no '{}' header on {phase}", s.signature_header),
+        ),
+        (Mechanism::Auto, None, None) => Verdict::Rejected(
+            "signature_absent",
+            format!("no RFC 9421 fields and no '{}' header on {phase}", s.signature_header),
+        ),
     };
     decide(verdict, phase, s.enforce)
+}
+
+fn reject_response(s: &Settings, code: &str) -> Response {
+    Response::new(s.reject_status)
+        .with_headers(vec![("Content-Type".to_string(), "application/json".to_string())])
+        .with_body(deny_body(code))
 }
 
 fn deny_body(code: &str) -> String {
@@ -969,10 +884,9 @@ fn sig_input_covers_content_digest(sig_input: Option<&str>) -> bool {
 
 /// Verify the `Content-Digest` header value against the SHA-256 of `body`.
 ///
-/// Returns `Some(Verdict::Rejected(...))` when:
-///   * content-digest is covered and the header is absent, or
-///   * the sha-256 entry in the header does not match the actual body hash.
-/// Returns `None` when content-digest is not covered, or when it matches.
+/// Returns `Some(Verdict::Rejected(...))` when content-digest is covered and the header is absent,
+/// or the sha-256 entry in the header does not match the actual body hash. Returns `None` when
+/// content-digest is not covered, or when it matches.
 ///
 /// Wire format per RFC 9530: `sha-256=:<base64>:`.
 fn check_content_digest(covered: bool, cd_header: Option<&str>, body: &[u8]) -> Option<Verdict> {
@@ -1073,14 +987,7 @@ async fn request_filter(
     // Reject immediately if the content-digest check failed (before even checking the signature).
     if let Some(v) = cd_verdict {
         if let Some((code, _detail)) = decide(v, "request", s.enforce) {
-            return Flow::Break(
-                Response::new(s.reject_status)
-                    .with_headers(vec![(
-                        "Content-Type".to_string(),
-                        "application/json".to_string(),
-                    )])
-                    .with_body(deny_body(code)),
-            );
+            return Flow::Break(reject_response(s, code));
         }
     }
 
@@ -1101,11 +1008,7 @@ async fn request_filter(
     match evaluate_async(presented, "request", Phase::Request, s, http, cache).await {
         // Detail is logged (logger::warn in decide), never returned to the caller — avoid
         // leaking internal verification detail across the trust boundary.
-        Some((code, _detail)) => Flow::Break(
-            Response::new(s.reject_status)
-                .with_headers(vec![("Content-Type".to_string(), "application/json".to_string())])
-                .with_body(deny_body(code)),
-        ),
+        Some((code, _detail)) => Flow::Break(reject_response(s, code)),
         None => Flow::Continue(()),
     }
 }
@@ -1121,69 +1024,27 @@ async fn response_filter(rs: ResponseState, s: &Settings, http: &HttpClient, cac
     let signature = hs.handler().header(SIG_HEADER);
     let cd_covered = sig_input_covers_content_digest(sig_input.as_deref());
     let cd_header = hs.handler().header("content-digest");
-    // Pre-collect all headers before potentially advancing to body state.
     let all_headers: Vec<(String, String)> = hs.handler().headers();
     let has_body = hs.contains_body();
 
-    // If content-digest is covered but the header is absent, reject while still in headers state
-    // (the only phase where send_response is straightforwardly available).
-    if cd_covered && cd_header.as_ref().map_or(true, |v| v.trim().is_empty()) {
-        if let Some((code, _detail)) = decide(
-            Verdict::Rejected(
-                "content_digest_missing",
-                "content-digest is a covered component but the header is absent".to_string(),
-            ),
-            "response",
-            s.enforce,
-        ) {
-            hs.send_response(
-                Response::new(s.reject_status)
-                    .with_headers(vec![(
-                        "Content-Type".to_string(),
-                        "application/json".to_string(),
-                    )])
-                    .with_body(deny_body(code)),
-            );
+    // Every check that does not need the body runs here, in the headers state: it is the only
+    // state where the gateway can still replace the upstream response with a local one, so a
+    // rejected response never reaches the client as a success.
+    let cd_missing = cd_covered && cd_header.as_ref().is_none_or(|v| v.trim().is_empty());
+    if cd_missing {
+        let verdict = Verdict::Rejected(
+            "content_digest_missing",
+            "content-digest is a covered component but the header is absent".to_string(),
+        );
+        if let Some((code, _detail)) = decide(verdict, "response", s.enforce) {
+            hs.send_response(reject_response(s, code));
             return;
         }
     }
-
-    // If content-digest is covered and the header is present, buffer the body and verify the hash.
-    // Advancing to body state consumes `hs` (and hence the send_response path from headers phase).
-    let cd_mismatch_in_enforce = if cd_covered && has_body {
-        let bs = hs.into_body_state().await;
-        let body = bs.handler().body();
-        match check_content_digest(true, cd_header.as_deref(), &body) {
-            Some(v) => {
-                if let Some((code, _)) = decide(v, "response", s.enforce) {
-                    // Replace the upstream response body with the error message.
-                    // Status code remains unchanged — PDK response-body-phase constraint.
-                    logger::warn!(
-                        "MCP content-digest MISMATCH on response [{code}]: \
-                         replacing body (status code unchanged — PDK body-phase constraint)"
-                    );
-                    let _ = bs.handler().set_body(deny_body(code).as_bytes());
-                    true
-                } else {
-                    false
-                }
-            }
-            None => false,
-        }
-    } else {
-        drop(hs);
-        false
-    };
-
-    if cd_mismatch_in_enforce {
-        return;
-    }
-
-    // Build the RFC 9421 MessageCtx from the pre-collected headers snapshot.
-    // On the response phase only @status and fields are available (no request-target components).
     let hdr = |name: &str| {
         all_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
     };
+    // Response phase: only @status and header fields resolve; request-target components do not.
     let ctx = rfc9421::MessageCtx {
         method: "",
         authority: "",
@@ -1197,13 +1058,36 @@ async fn response_filter(rs: ResponseState, s: &Settings, http: &HttpClient, cac
     if let Some((code, _detail)) =
         evaluate_async(presented, "response", Phase::Response, s, http, cache).await
     {
-        // Note: if body verification was needed we already consumed hs via into_body_state().
-        // If body verification was NOT needed, hs was dropped above. In either case we cannot
-        // call hs.send_response() here.
-        logger::warn!(
-            "MCP signature REJECTED on response [{code}]: \
-             cannot issue local reply from response body phase (PDK constraint)"
-        );
+        hs.send_response(reject_response(s, code));
+        return;
+    }
+
+    // Signature verified (or enforcement is observe). If it covers content-digest, the body must
+    // still hash to the signed digest.
+    if !(cd_covered && has_body) {
+        return;
+    }
+    // `into_headers_body_state` holds the response headers while the body is buffered, so a
+    // digest mismatch can still change the status instead of delivering an unverified 2xx.
+    let hb = hs.into_headers_body_state().await;
+    let body = hb.handler().body();
+    if let Some(v) = check_content_digest(true, cd_header.as_deref(), &body) {
+        if let Some((code, _detail)) = decide(v, "response", s.enforce) {
+            logger::warn!(
+                "MCP response rejected [{code}]: body does not match signed content-digest"
+            );
+            let deny = deny_body(code);
+            let h = hb.handler();
+            h.set_header(":status", &s.reject_status.to_string());
+            h.set_header("content-type", "application/json");
+            h.set_header("content-length", &deny.len().to_string());
+            for stale in
+                ["content-digest", "signature", "signature-input", "content-encoding", "etag"]
+            {
+                h.remove_header(stale);
+            }
+            let _ = h.set_body(deny.as_bytes());
+        }
     }
 }
 
@@ -1669,7 +1553,7 @@ mod tests {
         let key = j.select(Some("pub-key-1")).expect("select pub-key-1");
         let pem = jwk::jwk_to_pem(key).expect("convert");
         let s = settings();
-        let p = parse_header(&token, &s).ok().expect("parse header");
+        let p = parse_header(&token, &s).expect("parse header");
         match verify_with_pem(&token, &p, &pem, "acme-publisher", &s, NOW) {
             KeyOutcome::Trusted(n) => assert_eq!(n, "acme-publisher"),
             KeyOutcome::Reject(c, d) => panic!("rejected [{c}]: {d}"),

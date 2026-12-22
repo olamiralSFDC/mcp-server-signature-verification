@@ -1,5 +1,6 @@
 // Mints JWS + JWKS fixtures for integration tests, signed with / derived from the test keys.
 // Run: cargo run --example mint_fixtures  (native target)
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use p256::elliptic_curve::sec1::ToSec1Point;

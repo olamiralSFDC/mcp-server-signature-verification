@@ -4,7 +4,7 @@ A **production-structured** MuleSoft Omni Gateway custom policy (Rust → WASM, 
 verifies a **JWS signature** proving an MCP server (or external party) is an **authentic, trusted publisher**
 and has not been tampered with — the gateway-side piece of MCP **supply-chain provenance** .
 
-> **Status: PROVEN.** Compiles to WASM; **43 unit tests** (crypto/logic) + **17 integration tests**
+> **Status: PROVEN.** Compiles to WASM; **53 unit tests** (crypto/logic) + **24 integration tests**
 > against a **real Flex Gateway in Docker** all pass. This moves #34 from "achievable via custom policy" to
 > **"proven via custom policy."** (Validated in our PoC lab, 2026-11-24.)
 
@@ -23,6 +23,10 @@ whose payload names a **publisher**. The policy:
 Anything unsigned / malformed / wrong-alg / untrusted-key / expired / publisher-mismatch is **rejected**
 (fail-closed, HTTP 403 + JSON reason) when `enforcement: enforce`; in `observe` mode the violation is logged
 but allowed (for rollout/soak).
+
+On the **response** leg the policy is fail-closed too: an absent/invalid/untrusted/expired signature, a missing
+required component, or a body that does not match the signed `Content-Digest` is replaced by a local
+`rejectStatusCode` reply, so an unverified upstream body is never delivered as a 2xx.
 
 **Phase is configurable** — `verifyRequest` and/or `verifyResponse` (≥1 required). The same policy therefore
 works bound **inbound** (verify what the request carries) or **outbound** (verify the upstream MCP server's
@@ -45,6 +49,7 @@ response — the core #34 case). Verified: `on_request` + `on_response` chain in
 | `allowedAlgorithms` | string[] | `[ES256, RS256]` | accepted JWS `alg` values |
 | `requiredPublisherClaim` | string | `publisher` | payload claim naming the publisher |
 | `trustedPublishers` | object[] | — (**required**) | `{name, kid?, alg?, publicKeyPem}` allowlist |
+| `requiredComponents` | string[] | unset | RFC 9421: components every signature must cover; unset = `@method`+`@path` (request), `@status` (response) |
 | `enforcement` | enum | `enforce` | `enforce` (reject) or `observe` (log only) |
 | `rejectStatusCode` | int | 403 | status on rejection |
 
@@ -56,12 +61,16 @@ cargo install --locked cargo-generate@0.22.0
 anypoint-cli-v4 plugins:install anypoint-pdk-plugin        # needs the cafile fix below
 make setup                                                 # installs cargo-anypoint + llvm-cov
 
-make gen-keys       # generate throwaway test keypairs + sign fixtures (run once after unpacking)
+make gen-keys       # generate throwaway test keypairs + sign fixtures (run once on a clean checkout, before `make test`)
 make build          # compile the policy to WASM (target/wasm32-wasip1/release/*.wasm)
 cargo test --lib    # unit tests (verify_token crypto/logic, native)
 make test           # integration tests in a real Flex gateway (Docker)
 ```
 
+> **`group_id` placeholder.** `Cargo.toml` ships `[package.metadata.anypoint] group_id = "<YOUR_ANYPOINT_ORG_ID>"`.
+> For local builds (`make build`, `make test`) replace it with a real Anypoint organization id; the CLI rejects the
+> placeholder ("Invalid group-id"). Do not commit your org id back.
+>
 > **First run must create test keys.** The signing **private** keys are test-only and are
 > **not shipped**. `make gen-keys` creates disposable keypairs (`tests/keys/*.pem`) and re-signs the
 > fixtures; `make test` also does this automatically if the keys are missing. Never reuse these keys.
@@ -73,13 +82,13 @@ cargo run --example mint_fixtures   # re-mints tests/fixtures/{valid,untrusted}.
 ```
 
 ## Test evidence (2026-11-24)
-**Unit (native, `cargo test --lib`):** 43 passed — crypto/logic across Mode A (pinned key),
+**Unit (native, `cargo test --lib`):** 53 passed — crypto/logic across Mode A (pinned key),
 Mode B (JWKS), and RFC 9421, e.g. `accepts_valid_trusted_signature`, `rejects_untrusted_publisher_key`,
 `rejects_expired_token`, `rejects_publisher_claim_mismatch`, `rejects_alg_not_allowed`,
 `rejects_malformed_jws`, `config_requires_a_phase`, `observe_mode_does_not_reject`. Run
 `make gen-keys` first (generates the test keypairs + fixtures), then `cargo +1.97.0 test --lib`.
 
-**Integration (real `mulesoft/flex-gateway` in Docker, `make test`):** 17 tests across
+**Integration (real `mulesoft/flex-gateway` in Docker, `make test`):** 24 tests across
 `tests/{requests,jwks,mcp_flow,phases,rfc9421}.rs` — representative cases:
 | Case | Input | Result |
 |---|---|---|

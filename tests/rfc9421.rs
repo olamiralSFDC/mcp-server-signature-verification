@@ -5,20 +5,15 @@
 //
 // The test builds the RFC 9421 signature base EXACTLY as the policy will reconstruct it (same
 // covered components, same canonicalization) and signs it at request time with the trusted EC key
-// — i.e. it behaves like a real 9421-capable client. Covered components are "@method" + a
-// client-controlled "content-type" field, which pass through the gateway unchanged (no reliance on
-// authority/path rewriting for this first end-to-end proof).
+// — i.e. it behaves like a real 9421-capable client. Covered components are "@method", "@path"
+// (the policy's built-in request minimum) + a client-controlled "content-type" field.
 //
 // Requires Docker. Run with: make test
 
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine;
 use httpmock::MockServer;
-use p256::ecdsa::signature::Signer;
-use p256::ecdsa::{Signature, SigningKey};
-use p256::pkcs8::DecodePrivateKey;
 
 use pdk_test::port::Port;
 use pdk_test::services::flex::{ApiConfig, Flex, FlexConfig, PolicyConfig};
@@ -34,29 +29,18 @@ const TRUSTED_PRIV: &str = include_str!("keys/trusted-ec-private-pkcs8.pem");
 const UNTRUSTED_PRIV: &str = include_str!("keys/untrusted-ec-private-pkcs8.pem");
 
 const CONTENT_TYPE: &str = "application/json";
-const CREATED: i64 = 1_700_000_000; // fixed; policy only rejects created>now+300 or expired
 
-/// Build the RFC 9421 Signature-Input value for our fixed covered set + params.
-fn sig_input_value() -> String {
-    format!(
-        r#"sig1=("@method" "content-type");created={CREATED};keyid="pub-key-1";alg="ecdsa-p256-sha256""#
+/// Sign a GET to /mcp/ covering the policy's built-in minimum (@method, @path) plus content-type.
+/// Signed at call time (created = now, expires = now + 120 s), as a real 9421 client would.
+fn signed_get(priv_pem: &str) -> Signed {
+    sign_9421(
+        priv_pem,
+        &[
+            ("@method", "GET".to_string()),
+            ("@path", "/mcp/".to_string()),
+            ("content-type", CONTENT_TYPE.to_string()),
+        ],
     )
-}
-
-/// Reconstruct the exact signature base the policy will build for a GET with our covered set.
-fn signature_base() -> String {
-    // method GET (uppercased), content-type field value, then @signature-params = the SF after sig1=
-    let params = sig_input_value();
-    let after = params.strip_prefix("sig1=").unwrap();
-    format!("\"@method\": GET\n\"content-type\": {CONTENT_TYPE}\n\"@signature-params\": {after}")
-}
-
-/// Sign the base with the given EC private key and return the `Signature` field value (sig1=:b64:).
-fn signature_value(priv_pem: &str) -> String {
-    let sk = SigningKey::from_pkcs8_pem(priv_pem).expect("load EC priv");
-    let base = signature_base();
-    let sig: Signature = sk.sign(base.as_bytes());
-    format!("sig1=:{}:", B64.encode(sig.to_bytes()))
 }
 
 fn policy_config() -> PolicyConfig {
@@ -128,7 +112,8 @@ async fn get_signed(url: &str, sig_input: &str, signature: &str) -> anyhow::Resu
 #[pdk_test]
 async fn rfc9421_valid_signature_passes() -> anyhow::Result<()> {
     let (_c, url) = harness().await?;
-    let status = get_signed(&url, &sig_input_value(), &signature_value(TRUSTED_PRIV)).await?;
+    let signed = signed_get(TRUSTED_PRIV);
+    let status = get_signed(&url, &signed.input, &signed.signature).await?;
     assert_eq!(status, 202, "a valid RFC 9421 signature from the trusted key must reach upstream");
     Ok(())
 }
@@ -147,7 +132,8 @@ async fn rfc9421_absent_signature_is_rejected() -> anyhow::Result<()> {
 async fn rfc9421_untrusted_key_is_rejected() -> anyhow::Result<()> {
     let (_c, url) = harness().await?;
     // Same covered set + params (same keyid), but signed by an untrusted key.
-    let status = get_signed(&url, &sig_input_value(), &signature_value(UNTRUSTED_PRIV)).await?;
+    let signed = signed_get(UNTRUSTED_PRIV);
+    let status = get_signed(&url, &signed.input, &signed.signature).await?;
     assert_eq!(status, 403, "a signature from an untrusted key must be rejected");
     Ok(())
 }

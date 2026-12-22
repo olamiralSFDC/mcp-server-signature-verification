@@ -97,6 +97,7 @@ No other policies are required before this one. It operates independently of JWT
 | `vaultPublisherKid` | string | — | Optional `kid` for the vault-bound key (Mode C). Used to match the signature's `kid`. |
 | `vaultPublisherAlg` | string | — | Optional algorithm constraint for the vault-bound key (Mode C). |
 | `vaultPublisherKeyPem` | string | — | SPKI PEM public key for one publisher, resolved from Anypoint Secrets Manager or an external vault at init (Mode C). Mark as "Use a stored secret" in the API Manager UI. See [Mode C — Vault-bound key](#mode-c--vault-bound-key). |
+| `requiredComponents` | string[] | unset | RFC 9421 only. Components every accepted signature **must** cover (case-sensitive, as written in `Signature-Input`, e.g. `@method`, `@path`, `content-digest`). Extra covered components are allowed. When unset the built-in minimum applies per phase: `@method` + `@path` on requests, `@status` on responses. When set, the list replaces the built-in minimum for **both** phases. |
 | `enforcement` | `enforce` \| `observe` | `enforce` | `enforce` = reject on signature failure (fail-closed). `observe` = log the violation but allow the request through (for staged rollout). |
 | `rejectStatusCode` | integer | `403` | HTTP status returned when enforcement rejects a request. |
 
@@ -159,6 +160,8 @@ Publishers in the same `trustedPublishers` array may mix modes freely.
 This is the recommended mechanism — it is standards-conformant, covers HTTP components in the message rather than a separate payload, and provides strong protection against replay and tampering.
 
 > **Response signature component restriction:** Response signatures cannot reference request-derived components (`@method`, `@path`, `@authority`, `@scheme`) in this policy version. These fields are unavailable on the response phase and their RFC 9421 §4.2 request-binding parameter (`;req`) is not yet supported. Response signatures should cover `@status` and `content-digest`.
+
+> **Response phase is fail-closed.** With `enforcement: enforce`, every verification failure on the response leg — absent signature, malformed or invalid signature, untrusted key, expired signature, missing required component, missing `Content-Digest` header, or a body that does not match the signed `Content-Digest` — replaces the upstream response with a local `rejectStatusCode` (default 403) JSON reply. The unverified upstream body is never delivered to the client, and no 2xx status is returned for a rejected response. Header-only checks run before the body is read; when `content-digest` is covered the gateway holds the response headers while the body is buffered and hashed, so the status can still be changed on a mismatch. This behaviour was validated on Flex Gateway 1.13.0. With `enforcement: observe` the violation is only logged and the response is forwarded unchanged.
 
 ### JWS — Compact JSON Web Signature (fallback)
 
@@ -380,6 +383,7 @@ The `gen-test-keys.sh` script in the repository generates EC and RSA key pairs s
 
 - Rust toolchain 1.97.0 (`rust-toolchain.toml` pins this automatically)
 - `wasm32-wasip1` target: `rustup target add --toolchain 1.97.0 wasm32-wasip1`
+- A real Anypoint organization id in `[package.metadata.anypoint] group_id` in `Cargo.toml` for local builds (the committed value is the placeholder `<YOUR_ANYPOINT_ORG_ID>`, which the CLI rejects)
 - `cargo-anypoint` and `anypoint-cli-v4`: `make setup`
 
 ### Commands
@@ -390,6 +394,12 @@ make build
 
 # Run unit tests (no gateway required)
 cargo +1.97.0 test --lib
+
+# Generate throwaway test keypairs (required once on a clean checkout, before `make test`)
+./gen-test-keys.sh
+
+# Run the integration tests against a real Flex Gateway in Docker (needs the keys above)
+make test
 
 # Regenerate JWS / JWKS test fixtures after key or publisher name changes
 cargo +1.97.0 run --example mint_fixtures
@@ -468,7 +478,7 @@ Additional recommended components for stronger guarantees:
 - `@authority` — the target host
 - `@target-uri` — the full request URI
 
-The policy does not enforce a minimum covered-components list beyond what the publisher emits — but weak coverage (e.g. not including `@method` or `@path`) reduces the tamper-resistance of the signature. Publishers should follow the minimum recommendations above and document what they cover.
+The policy **enforces** this minimum: a signature that omits a required component is rejected even if the signature itself is cryptographically valid. Use `requiredComponents` to replace the built-in minimum with your own list (for example to also require `content-digest` or `@authority`). Extra covered components are always allowed. Signatures must also carry an `expires` parameter, and `expires - created` may not exceed 300 seconds.
 
 ### How does key rotation work per mode?
 

@@ -1,7 +1,7 @@
 # Copyright 2026 Salesforce, Inc. All rights reserved.
 [package]
 name = "mcp_server_signature_verification"
-version = "1.1.0"
+version = "1.2.0"
 rust-version = "1.88.0"
 edition = "2021"
 resolver = "2"
@@ -14,7 +14,7 @@ definition_asset_id = "mcp-server-signature-verification"
 implementation_asset_id = "mcp-server-signature-verification-flex"
 
 [dependencies]
-pdk = { version = "1.11.0" }
+pdk = { version = "1.11.0", features = ["enable_stop_iteration"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 anyhow = "1.0"

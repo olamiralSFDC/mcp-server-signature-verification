@@ -4,7 +4,7 @@
 //
 // The mock backend behaves like an MCP server: it answers JSON-RPC `tools/call` with a proper
 // `result` envelope. The policy sits in front, verifying the server-signature the caller presents
-// (RFC 9421 over @method + content-type). This is the #34 shape: an MCP endpoint where every call
+// (RFC 9421 over @method + @path + content-type). This is the #34 shape: an MCP endpoint where every call
 // must carry a trusted-publisher signature.
 //
 // NOTE on MCP Support: the built-in "MCP Support" policy makes Flex parse MCP semantics
@@ -15,14 +15,10 @@
 //
 // Requires Docker. Run with: make test
 
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine;
 use httpmock::MockServer;
-use p256::ecdsa::signature::Signer;
-use p256::ecdsa::{Signature, SigningKey};
-use p256::pkcs8::DecodePrivateKey;
 
 use pdk_test::port::Port;
 use pdk_test::services::flex::{ApiConfig, Flex, FlexConfig, PolicyConfig};
@@ -35,27 +31,19 @@ const FLEX_PORT: Port = 8084;
 const TRUSTED_PUB: &str = include_str!("keys/trusted-ec-public.pem");
 const TRUSTED_PRIV: &str = include_str!("keys/trusted-ec-private-pkcs8.pem");
 const CONTENT_TYPE: &str = "application/json";
-const CREATED: i64 = 1_700_000_000;
-
 /// A real MCP JSON-RPC tools/call request body.
 const MCP_TOOLS_CALL: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_item","arguments":{"id":"1"}}}"#;
 
-fn sig_input_value() -> String {
-    format!(
-        r#"sig1=("@method" "content-type");created={CREATED};keyid="pub-key-1";alg="ecdsa-p256-sha256""#
+/// Sign a POST to /mcp/ covering @method, @path (built-in request minimum) and content-type.
+fn signed_post(priv_pem: &str) -> Signed {
+    sign_9421(
+        priv_pem,
+        &[
+            ("@method", "POST".to_string()),
+            ("@path", "/mcp/".to_string()),
+            ("content-type", CONTENT_TYPE.to_string()),
+        ],
     )
-}
-
-/// Signature base for a POST with our covered set (mirrors the policy's reconstruction).
-fn signature_base_post() -> String {
-    let after = sig_input_value().strip_prefix("sig1=").unwrap().to_string();
-    format!("\"@method\": POST\n\"content-type\": {CONTENT_TYPE}\n\"@signature-params\": {after}")
-}
-
-fn signature_value(priv_pem: &str) -> String {
-    let sk = SigningKey::from_pkcs8_pem(priv_pem).expect("load EC priv");
-    let sig: Signature = sk.sign(signature_base_post().as_bytes());
-    format!("sig1=:{}:", B64.encode(sig.to_bytes()))
 }
 
 fn policy_config() -> PolicyConfig {
@@ -117,12 +105,13 @@ async fn harness() -> anyhow::Result<(TestComposite, String)> {
 async fn mcp_tools_call_with_valid_signature_reaches_server() -> anyhow::Result<()> {
     let (_c, url) = harness().await?;
     let client = reqwest::Client::new();
+    let signed = signed_post(TRUSTED_PRIV);
     let resp = client
         .post(format!("{url}/mcp/"))
         .header("content-type", CONTENT_TYPE)
         .header("accept", "application/json, text/event-stream")
-        .header("signature-input", sig_input_value())
-        .header("signature", signature_value(TRUSTED_PRIV))
+        .header("signature-input", signed.input)
+        .header("signature", signed.signature)
         .body(MCP_TOOLS_CALL)
         .send()
         .await?;

@@ -17,6 +17,7 @@
 // Requires Docker. Run with: make test
 // Fixtures: tests/fixtures/{valid,valid-rotated}.jws + tests/fixtures/jwks*.json (mint_fixtures).
 
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 
 use httpmock::MockServer;

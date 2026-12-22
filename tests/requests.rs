@@ -3,6 +3,7 @@
 // untrusted signature is rejected (403). Fixtures are real ES256-signed tokens (see
 // examples/mint_fixtures.rs). Requires Docker. Run with: make test
 
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 
 use httpmock::MockServer;

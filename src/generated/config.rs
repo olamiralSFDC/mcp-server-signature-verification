@@ -3,7 +3,11 @@ use serde::Deserialize;
 pub struct TrustedPublishers0Config {
     #[serde(alias = "alg")]
     pub alg: Option<String>,
-    #[serde(alias = "jwksUrl", default, deserialize_with = "pdk::serde::deserialize_service_opt")]
+    #[serde(
+        alias = "jwksUrl",
+        default,
+        deserialize_with = "pdk::serde::deserialize_service_opt"
+    )]
     pub jwks_url: Option<pdk::hl::Service>,
     #[serde(alias = "kid")]
     pub kid: Option<String>,
@@ -49,16 +53,17 @@ pub struct Config {
 }
 #[pdk::hl::entrypoint_flex]
 fn init(abi: &dyn pdk::flex_abi::api::FlexAbi) -> Result<(), anyhow::Error> {
-    let config: Config = serde_json::from_slice(abi.get_configuration()).map_err(|err| {
-        anyhow::anyhow!(
-            "Failed to parse configuration '{}'. Cause: {}",
-            String::from_utf8_lossy(abi.get_configuration()),
-            err
-        )
-    })?;
+    let config: Config = serde_json::from_slice(abi.get_configuration())
+        .map_err(|err| {
+            anyhow::anyhow!(
+                "Failed to parse configuration '{}'. Cause: {}",
+                String::from_utf8_lossy(abi.get_configuration()), err
+            )
+        })?;
     if config.trusted_publishers.is_some() {
         for current in config.trusted_publishers.clone().unwrap() {
-            if let Some(service) = current.jwks_url {
+            if current.jwks_url.is_some() {
+                let service = current.jwks_url.unwrap();
                 abi.service_create(service)?;
             }
         }

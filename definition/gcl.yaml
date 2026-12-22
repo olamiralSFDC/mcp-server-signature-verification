@@ -140,6 +140,17 @@ spec:
       "@context":
         "@characteristics":
           - "security:sensitive"
+    # --- RFC 9421 minimum covered components ---
+    requiredComponents:
+      type: array
+      items:
+        type: string
+      description: >-
+        RFC 9421 only. Components every accepted signature MUST cover (case-sensitive, as written
+        in Signature-Input, e.g. "@method", "@path", "@authority", "content-digest"). A signature
+        that omits any of them is rejected; extra covered components are allowed. When unset the
+        built-in minimum applies per phase: "@method" and "@path" on requests, "@status" on
+        responses. If set, the list replaces the built-in minimum for both phases.
     # --- Failure behaviour ---
     enforcement:
       type: string
